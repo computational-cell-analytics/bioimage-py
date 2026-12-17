@@ -287,7 +287,8 @@ class TablePartWriter:
         self._parquet = None
 
         try:
-            with open(tmp_path, "rb") as file:
+            # Windows fsync (_commit) needs a writable handle; a read-only one raises EBADF.
+            with open(tmp_path, "r+b") as file:
                 os.fsync(file.fileno())
             file_size = os.path.getsize(tmp_path)
             checksum = _file_checksum(tmp_path)
