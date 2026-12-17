@@ -9,6 +9,7 @@ from typing import Optional, Sequence, Tuple
 
 import numpy as np
 
+from ..progress import ProgressLike
 from ..runner.config import RunnerConfig
 from ..sources import SourceLike
 from ._common import build_table
@@ -48,6 +49,7 @@ def cremi_score(
     job_type: str = "local",
     job_config: Optional[RunnerConfig] = None,
     mask: Optional[SourceLike] = None,
+    progress: ProgressLike = None,
 ) -> Tuple[float, float, float, float]:
     """Compute the CREMI score between two segmentations.
 
@@ -62,6 +64,8 @@ def cremi_score(
         job_type: Execution backend: one of ``"local"``, ``"subprocess"`` or ``"slurm"``.
         job_config: Backend configuration (a `RunnerConfig` / `SlurmConfig`).
         mask: Optional binary mask; voxels outside the mask are excluded.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The split variation of information, the merge variation of information, the adapted rand error,
@@ -69,5 +73,5 @@ def cremi_score(
     """
     table = build_table(segmentation, groundtruth, ignore_seg=ignore_seg, ignore_gt=ignore_gt,
                         num_workers=num_workers, block_shape=block_shape, job_type=job_type,
-                        job_config=job_config, mask=mask)
+                        job_config=job_config, mask=mask, progress=progress)
     return cremi_scores(table, use_log2=use_log2)

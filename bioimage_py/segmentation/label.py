@@ -13,11 +13,13 @@ already-named chunk file.
 """
 from __future__ import annotations
 
-from typing import Dict, Optional, Sequence, Tuple
+import itertools
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import bioimage_cpp as bic
 import numpy as np
 
+from ..progress import ProgressLike
 from ..runner import get_runner
 from ..runner.config import RunnerConfig
 from ..sources import Source, SourceLike, as_source
@@ -77,32 +79,53 @@ def _make_stage1(shape: Tuple[int, ...], block_shape: Tuple[int, ...], connectiv
     return _compute
 
 
-def _make_stage2(shape: Tuple[int, ...], block_shape: Tuple[int, ...]) -> ComputeFn:
+def _face_offsets(ndim: int, connectivity: int) -> List[Tuple[int, ...]]:
+    """Return the in-face neighbor offsets across a block face for the given connectivity.
+
+    Two voxels on opposite sides of a face differ by one along the face axis. They are neighbors
+    if at most ``connectivity - 1`` of the other axes differ, each by one.
+    """
+    return [offset for offset in itertools.product((-1, 0, 1), repeat=ndim - 1)
+            if sum(o != 0 for o in offset) <= connectivity - 1]
+
+
+def _make_stage2(shape: Tuple[int, ...], block_shape: Tuple[int, ...], connectivity: int) -> ComputeFn:
     """Build stage 2: collect label equivalences across lower block faces."""
+    ndim = len(shape)
+    offsets = _face_offsets(ndim, connectivity)
+    # Diagonal neighbors of a face voxel can lie in a block next to the face, also across block
+    # edges and corners. One extra voxel along each in-face axis covers them.
+    extend = 1 if connectivity > 1 else 0
 
     def _compute(block: BlockDescriptor, inputs: Sequence[Source], outputs: Sequence[Source],
                  mask: Optional[Source]) -> Optional[np.ndarray]:
         output_ = inputs[0]  # the labeled volume, passed as a read-only input
-        ndim = len(shape)
         blocking = get_blocking(shape, block_shape)
         block_id = blocking.coordinates_to_block_id([int(c) for c in block.begin])
 
         pairs = []
-        block_roi = to_roi(block)
         for axis in range(ndim):
             if blocking.get_neighbor_id(block_id, axis, True) == -1:  # no lower neighbor
                 continue
             b0 = int(block.begin[axis])
-            slab_roi = list(block_roi)
+            slab_roi = [slice(max(0, int(b) - extend), min(int(s), int(e) + extend))
+                        for b, e, s in zip(block.begin, block.end, shape)]
             slab_roi[axis] = slice(b0 - 1, b0 + 1)  # 2-thick slab straddling the boundary
             slab = output_[tuple(slab_roi)]
             lo = tuple(slice(0, 1) if d == axis else slice(None) for d in range(ndim))
             hi = tuple(slice(1, 2) if d == axis else slice(None) for d in range(ndim))
-            labels_b = np.squeeze(slab[lo], axis=axis)  # neighbor side
-            labels_a = np.squeeze(slab[hi], axis=axis)  # this block side
-            keep = (labels_a != 0) & (labels_b != 0)
-            if keep.any():
-                pairs.append(np.stack([labels_a[keep], labels_b[keep]], axis=1).astype("uint64"))
+            lower = np.squeeze(slab[lo], axis=axis)  # neighbor side
+            upper = np.squeeze(slab[hi], axis=axis)  # this block side
+            for offset in offsets:
+                # The upper voxel at in-face position p is paired with the lower voxel at p + offset.
+                upper_view = tuple(slice(None) if o == 0 else slice(None, -1) if o > 0 else slice(1, None)
+                                   for o in offset)
+                lower_view = tuple(slice(None) if o == 0 else slice(1, None) if o > 0 else slice(None, -1)
+                                   for o in offset)
+                labels_a, labels_b = upper[upper_view], lower[lower_view]
+                keep = (labels_a != 0) & (labels_b != 0)
+                if keep.any():
+                    pairs.append(np.stack([labels_a[keep], labels_b[keep]], axis=1).astype("uint64"))
 
         if not pairs:
             return None
@@ -122,11 +145,12 @@ def label(
     job_config: Optional[RunnerConfig] = None,
     num_workers: int = 1,
     mask: Optional[SourceLike] = None,
+    progress: ProgressLike = None,
 ) -> SourceLike:
     """Label connected components of (optionally thresholded) data, block-wise.
 
     Unlike the single-pass operations, ``label`` is multi-stage with a global cross-block merge
-    (per-block labeling, then a union-find over touching components across block faces), so it
+    (per-block labeling, then a union-find over neighboring components across block borders), so it
     does **not** accept ``block_ids`` or ``resume_from``: a failed run must be re-run whole (it is
     idempotent given the same ``output``).
 
@@ -137,8 +161,8 @@ def label(
             distributed execution.
         threshold: If given, the input is binarized as ``input > threshold``; otherwise the
             input is treated as a binary foreground mask.
-        connectivity: Neighbour connectivity in ``[1, ndim]`` (``1`` = orthogonal). Defaults
-            to ``1``; values ``> 1`` are only supported for the direct (single-block) path.
+        connectivity: Neighbour connectivity in ``[1, ndim]`` (``1`` = orthogonal, ``ndim`` = full).
+            Defaults to ``1``.
         block_shape: Shape of the processing blocks. Defaults to the input/output chunk shape;
             required for unchunked data.
         job_type: Execution backend: one of ``"local"``, ``"subprocess"`` or ``"slurm"``.
@@ -146,6 +170,8 @@ def label(
         num_workers: Number of parallel workers (threads for ``local``, tasks for distributed
             backends).
         mask: Optional binary mask; values outside the mask are excluded from the foreground.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The output array (the provided ``output``, or a newly allocated numpy array), labeled
@@ -158,11 +184,6 @@ def label(
         raise ValueError(f"connectivity must be in [1, {ndim}], got {conn}.")
 
     direct = is_direct(job_type, num_workers, block_shape) and mask is None
-    if conn > 1 and not direct:
-        raise NotImplementedError(
-            "Block-wise labeling only supports connectivity=1 (orthogonal). Use the direct "
-            "path (local, single worker, no block_shape, no mask) for higher connectivity."
-        )
 
     if output is None:
         if job_type != "local":
@@ -200,14 +221,14 @@ def label(
     stage1 = _make_stage1(tuple(src.shape), block_shape, conn, threshold, offset_factor)
     id_results = runner.run(stage1, [input], outputs=[out_array], block_shape=block_shape,
                             mask=mask, num_workers=num_workers, has_return_val=True,
-                            name="label-blocks")
+                            name="label-blocks", progress=progress)
     id_arrays = [a for a in id_results if a is not None and len(a)]
     real_labels = np.unique(np.concatenate(id_arrays)) if id_arrays else np.zeros((0,), dtype="uint64")
 
     # Stage 2: collect label equivalences across lower block faces.
-    stage2 = _make_stage2(tuple(src.shape), block_shape)
+    stage2 = _make_stage2(tuple(src.shape), block_shape, conn)
     pair_results = runner.run(stage2, [out_array], block_shape=block_shape,
-                              num_workers=num_workers, has_return_val=True, name="merge-faces")
+                              num_workers=num_workers, has_return_val=True, name="merge-faces", progress=progress)
     pairs = [p for p in pair_results if p is not None]
     assignments = (np.unique(np.concatenate(pairs, axis=0), axis=0)
                    if pairs else np.zeros((0, 2), dtype="uint64"))
@@ -234,5 +255,5 @@ def label(
 
     # Stage 4: apply the mapping in place through the canonical node-label writer (relabel).
     out_array = relabel(out_array, mapping, output=out_array, block_shape=block_shape,
-                        job_type=job_type, job_config=job_config, num_workers=num_workers)
+                        job_type=job_type, job_config=job_config, num_workers=num_workers, progress=progress)
     return out_array

@@ -211,14 +211,19 @@ def max(
     return result
 ```
 
-The local runner uses `ThreadPoolExecutor` and `tqdm`. It keeps at most twice the worker count in
+The local runner uses `ThreadPoolExecutor`. It keeps at most twice the worker count in
 pending futures. A no-return run does not allocate a result container.
+
+All runners report progress through `bioimage_py.progress.progress_bar`. The `progress` argument selects
+a bar (`napari.utils.progress` on the main thread if napari is loaded, otherwise `tqdm`), no display, or a
+`Progress` object with `start(total, name)` and `update(increment)`. Each runner reports on the calling
+thread. The `progress` value stays in the orchestrating process and is not part of the payload.
 
 The distributed runner adds persistent work and completion state:
 
 - The runner converts each input/output/mask to a `Source` and obtains its `to_spec()`. If a source is not reopenable (e.g. a numpy array), it fails early with a clear message.
 - It creates a temporary folder on a **shared filesystem** and submits one array job. The harness loads the cloudpickled payload and compact task assignment. It reopens source arrays and processes the assignment in order. Each task writes cumulative completion records to one binary journal. A record contains the completed unit count and logical item count. Ordered return operations write a length-framed result before the matching completion record. Reducer operations write one atomic accumulator before the matching completion record. The manifest stores the work plan, task assignments, and submission history. Resume starts at each task's completed prefix. Reattach uses the same stored assignments.
-- The runner polls Slurm at the configured interval. The progress bar sums logical item counts from the binary journals. A `.success` sentinel shows that a task reached its end. The journal shows the completed assignment prefix. The runner uses `sacct` because `squeue` drops finished jobs.
+- The runner polls Slurm at the configured interval. The progress display sums logical item counts from the binary journals. A `.success` sentinel shows that a task reached its end. The journal shows the completed assignment prefix. The runner uses `sacct` because `squeue` drops finished jobs.
 - `_finalize` converts each incomplete assignment suffix into compact failed work. It preserves the temp folder on failure. On success, it collects ordered results or streams reducer accumulators. It then removes the folder.
 
 

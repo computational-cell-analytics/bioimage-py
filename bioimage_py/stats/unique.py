@@ -16,6 +16,7 @@ from typing import List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from ..progress import ProgressLike
 from ..runner import get_runner
 from ..runner.config import RunnerConfig
 from ..sources import Source, SourceLike, as_source
@@ -73,6 +74,8 @@ def unique(
     mask: Optional[SourceLike] = None,
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
+    *,
+    progress: ProgressLike = None,
 ) -> Union[np.ndarray, Tuple[np.ndarray, np.ndarray]]:
     """Compute the unique values of the data, optionally with their counts.
 
@@ -89,6 +92,8 @@ def unique(
         block_ids: Restrict processing to these block ids (e.g. to re-run previously failed blocks).
         resume_from: Distributed only; the preserved temp folder of a failed run to resume and
             merge (see ``runner.run``). Mutually exclusive with ``block_ids``.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The sorted unique values. If ``return_counts`` is set, a ``(values, counts)`` tuple, where
@@ -105,5 +110,6 @@ def unique(
     runner = get_runner(job_type, job_config)
     results = runner.run(_make_unique_block(return_counts), [input], num_workers=num_workers,
                          block_shape=block_shape, mask=mask, block_ids=block_ids,
-                         resume_from=resume_from, has_return_val=True, name="unique")
+                         resume_from=resume_from, has_return_val=True, name="unique",
+                         progress=progress)
     return _merge_unique(results, return_counts, np.dtype(src.dtype))

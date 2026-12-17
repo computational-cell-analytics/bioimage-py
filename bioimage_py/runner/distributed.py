@@ -11,7 +11,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import warnings
 from concurrent import futures
@@ -21,8 +20,8 @@ import bioimage_cpp
 import cloudpickle
 import numpy
 from bioimage_cpp.utils import Blocking
-from tqdm import tqdm
 
+from ..progress import ProgressLike, progress_bar
 from ..sources.base import Source
 from ..util import ComputeFn, maybe_warn_imbalance
 from ._diagnostics import (append_attempt, atomic_write_json, attempt_folder, create_manifest,
@@ -244,6 +243,7 @@ class _DistributedRunner(Runner):
         roi: Optional[Tuple[slice, ...]],
         pre_cleanup: Optional[Callable[[str], None]] = None,
         reducer: Optional[Reducer[Any, Any, Any]] = None,
+        progress: ProgressLike = None,
     ) -> Any:
         # Validate up front that every source can be reopened on a worker (file-backed).
         # to_spec() raises here for numpy inputs, the actionable "numpy is local-only" failure.
@@ -264,7 +264,7 @@ class _DistributedRunner(Runner):
             routing = make_shard_routing(blocking, shard_shapes)
         return self._run_work(
             function, block_ids, payload_extra, has_return_val, num_workers, name,
-            pre_cleanup, routing=routing, reducer=reducer,
+            pre_cleanup, routing=routing, reducer=reducer, progress=progress,
         )
 
     def _execute_map(
@@ -277,9 +277,11 @@ class _DistributedRunner(Runner):
         name: str,
         pre_cleanup: Optional[Callable[[str], None]] = None,
         reducer: Optional[Reducer[Any, Any, Any]] = None,
+        progress: ProgressLike = None,
     ) -> Any:
         return self._run_work(function, item_ids, {"mode": "map"}, has_return_val,
-                              num_workers, name, pre_cleanup, reducer=reducer)
+                              num_workers, name, pre_cleanup, reducer=reducer,
+                              progress=progress)
 
     def _execute_batches(
         self,
@@ -291,9 +293,11 @@ class _DistributedRunner(Runner):
         name: str,
         pre_cleanup: Optional[Callable[[str], None]] = None,
         result_sink: Optional["TableDataset"] = None,
+        progress: ProgressLike = None,
     ) -> Any:
         return self._run_work(function, batches, {"mode": "batch"}, has_return_val,
-                              num_workers, name, pre_cleanup, result_sink=result_sink)
+                              num_workers, name, pre_cleanup, result_sink=result_sink,
+                              progress=progress)
 
     def _run_work(
         self,
@@ -307,8 +311,12 @@ class _DistributedRunner(Runner):
         routing: Optional[Any] = None,
         result_sink: Optional["TableDataset"] = None,
         reducer: Optional[Reducer[Any, Any, Any]] = None,
+        progress: ProgressLike = None,
     ) -> Any:
-        """Persist compact work, launch tasks, and finalize the run."""
+        """Persist compact work, launch tasks, and finalize the run.
+
+        ``progress`` stays in the orchestrating process. It is not part of the payload.
+        """
         tmp = tempfile.mkdtemp(prefix="bioimage_py_", dir=self.config.tmp_root)
         for sub in ("results", "success", "error", "timings", "progress", "work"):
             os.makedirs(os.path.join(tmp, sub), exist_ok=True)
@@ -380,7 +388,7 @@ class _DistributedRunner(Runner):
         if incomplete is None or incomplete:
             self._launch_and_wait(
                 tmp, n_tasks, num_workers, name,
-                task_ids=None if incomplete is None else incomplete,
+                task_ids=None if incomplete is None else incomplete, progress=progress,
             )
         return self._finalize(tmp, has_return_val, name, pre_cleanup=pre_cleanup)
 
@@ -679,7 +687,8 @@ class _DistributedRunner(Runner):
         )
 
     def _launch_and_wait(self, tmp: str, n_tasks: int, num_workers: int, name: str,
-                         task_ids: Optional[Sequence[int]] = None) -> None:
+                         task_ids: Optional[Sequence[int]] = None,
+                         progress: ProgressLike = None) -> None:
         """Launch the worker tasks and block until they have all finished.
 
         ``task_ids`` restricts the launch to a subset of task indices (used by :meth:`resume`
@@ -688,12 +697,15 @@ class _DistributedRunner(Runner):
         raise NotImplementedError
 
     def _resume_entry(self, tmp_folder: str, *, name: str,
-                      pre_cleanup: Optional[Callable[[str], None]]) -> Any:
+                      pre_cleanup: Optional[Callable[[str], None]],
+                      progress: ProgressLike = None) -> Any:
         """Distributed override of :meth:`Runner._resume_entry`: resume from the temp folder."""
-        return self.resume(tmp_folder, name=name or "resume", pre_cleanup=pre_cleanup)
+        return self.resume(tmp_folder, name=name or "resume", pre_cleanup=pre_cleanup,
+                           progress=progress)
 
     def resume(self, tmp_folder: str, *, name: str = "resume", num_workers: Optional[int] = None,
-               pre_cleanup: Optional[Callable[[str], None]] = None) -> Any:
+               pre_cleanup: Optional[Callable[[str], None]] = None,
+               progress: ProgressLike = None) -> Any:
         """Resume a previously-failed run from its preserved temp folder.
 
         The runner relaunches tasks with incomplete assignment prefixes. It then collects or
@@ -704,6 +716,7 @@ class _DistributedRunner(Runner):
             name: A short name for the progress display.
             num_workers: Override for the worker count; defaults to the run's persisted value.
             pre_cleanup: Optional ``pre_cleanup(tmp)`` callback forwarded to :meth:`_finalize`.
+            progress: The progress display; see :meth:`Runner.run`.
 
         Returns:
             The reducer result, ordered work-unit results, or ``None`` for a no-return run.
@@ -737,7 +750,8 @@ class _DistributedRunner(Runner):
                 tmp_folder, dataset, work, assignments,
             )
         if incomplete:
-            self._launch_and_wait(tmp_folder, n_tasks, num_workers, name, task_ids=incomplete)
+            self._launch_and_wait(tmp_folder, n_tasks, num_workers, name, task_ids=incomplete,
+                                  progress=progress)
         return self._finalize(tmp_folder, has_return_val, name, pre_cleanup=pre_cleanup)
 
 
@@ -751,11 +765,13 @@ class SubprocessRunner(_DistributedRunner):
     backend_name = "subprocess"
 
     def _launch_and_wait(self, tmp: str, n_tasks: int, num_workers: int, name: str,
-                         task_ids: Optional[Sequence[int]] = None) -> None:
+                         task_ids: Optional[Sequence[int]] = None,
+                         progress: ProgressLike = None) -> None:
         """Run each task as a local subprocess, up to ``num_workers`` concurrently.
 
-        A background thread sums logical item counts from the task journals. ``task_ids``
-        restricts the launch to a resume subset. The progress bar still spans all tasks.
+        The calling thread sums the logical item counts from the task journals and reports
+        them, so a ``progress`` object is called on this thread only. ``task_ids`` restricts
+        the launch to a resume subset. The progress display still spans all tasks.
         """
         ids = list(range(n_tasks)) if task_ids is None else list(task_ids)
         python = self.config.python_executable or sys.executable
@@ -839,32 +855,22 @@ class SubprocessRunner(_DistributedRunner):
             return succeeded
 
         n_items = _total_logical_items(tmp)
-        stop = threading.Event()
-        bar_thread = None
-        if name:
-            def _poll_bar() -> None:
-                counter = _CompletionJournalCounter(tmp, n_tasks)
-                with tqdm(total=n_items, desc=name, unit="item") as pbar:
-                    while not stop.wait(0.5):
-                        pbar.n = min(counter.count(), n_items)
-                        pbar.refresh()
-                    pbar.n = min(counter.count(), n_items)
-                    pbar.refresh()
-            bar_thread = threading.Thread(target=_poll_bar, daemon=True)
-            bar_thread.start()
+        counter = _CompletionJournalCounter(tmp, n_tasks)
         try:
-            with futures.ThreadPoolExecutor(max(1, int(num_workers))) as tp:
-                succeeded = list(tp.map(_run_task, ids))
+            with progress_bar(n_items, name, progress, unit="item") as reporter, \
+                    futures.ThreadPoolExecutor(max(1, int(num_workers))) as tp:
+                task_futures = [tp.submit(_run_task, task_id) for task_id in ids]
+                pending = set(task_futures)
+                while pending:
+                    _, pending = futures.wait(pending, timeout=0.5)
+                    reporter.advance_to(counter.count())
+                succeeded = [future.result() for future in task_futures]
         except BaseException:
             update_attempt(tmp, attempt_number, status="interrupted", finished_at=utc_now())
             raise
         else:
             status = "succeeded" if all(succeeded) else "failed"
             update_attempt(tmp, attempt_number, status=status, finished_at=utc_now())
-        finally:
-            stop.set()
-            if bar_thread is not None:
-                bar_thread.join()
 
 
 # Scheduler states from which a task will not progress further. The ground truth for
@@ -926,7 +932,8 @@ class SlurmRunner(_DistributedRunner):
         return self._max_array_cache
 
     def _launch_and_wait(self, tmp: str, n_tasks: int, num_workers: int, name: str,
-                         task_ids: Optional[Sequence[int]] = None) -> None:
+                         task_ids: Optional[Sequence[int]] = None,
+                         progress: ProgressLike = None) -> None:
         """Submit an sbatch array job for the tasks and poll until they all finish.
 
         Args:
@@ -937,6 +944,7 @@ class SlurmRunner(_DistributedRunner):
             task_ids: Restrict the submitted array to this subset of task indices (used by
                 :meth:`resume` to resubmit only the incomplete tasks); ``None`` submits all
                 ``0 .. n_tasks - 1``.
+            progress: The progress display; see :meth:`Runner.run`.
         """
         launch_ids = (list(range(n_tasks)) if task_ids is None
                       else sorted(set(int(task_id) for task_id in task_ids)))
@@ -990,7 +998,8 @@ class SlurmRunner(_DistributedRunner):
 
         poll_states: Dict[int, str] = {}
         try:
-            poll_states = self._poll(job_id, n_tasks, tmp, name, task_ids=launch_ids)
+            poll_states = self._poll(job_id, n_tasks, tmp, name, task_ids=launch_ids,
+                                     progress=progress)
         except BaseException as error:
             accounting_path = self._persist_slurm_outcomes(
                 tmp, attempt_number, job_id, launch_ids, poll_states
@@ -1365,7 +1374,8 @@ class SlurmRunner(_DistributedRunner):
         return True
 
     def _poll(self, job_id: str, n_tasks: int, tmp: str, name: str,
-              task_ids: Optional[Sequence[int]] = None) -> Dict[int, str]:
+              task_ids: Optional[Sequence[int]] = None,
+              progress: ProgressLike = None) -> Dict[int, str]:
         """Poll ``sacct`` until every task has a visible sentinel or is confirmed dead.
 
         The scheduler ``State`` is not subject to NFS lag, but the ``.success`` sentinels the
@@ -1377,11 +1387,12 @@ class SlurmRunner(_DistributedRunner):
 
         Args:
             job_id: The submitted array job id.
-            n_tasks: The total number of tasks covered by the progress bar.
+            n_tasks: The total number of tasks covered by the progress display.
             tmp: The job temp folder (where sentinels are written).
-            name: A short name for the progress bar (disables it when empty).
+            name: A short name for the progress display.
             task_ids: The subset of task indices this job actually runs (a resume submits only
                 the incomplete tasks); resolution is over this subset, ``None`` means all tasks.
+            progress: The progress display; see :meth:`Runner.run`.
         """
         poll_ids = (list(range(n_tasks)) if task_ids is None
                     else sorted(set(int(task_id) for task_id in task_ids)))
@@ -1397,7 +1408,7 @@ class SlurmRunner(_DistributedRunner):
         n_items = _total_logical_items(tmp)
         counter = _CompletionJournalCounter(tmp, n_tasks)
         states: Dict[int, str] = {}
-        with tqdm(total=n_items, desc=name or None, disable=not name, unit="item") as pbar:
+        with progress_bar(n_items, name, progress, unit="item") as reporter:
             while len(resolved) < len(poll_ids):
                 states = self._sacct_states(job_id)
                 if states is None:  # transient sacct error: skip this poll.
@@ -1428,11 +1439,9 @@ class SlurmRunner(_DistributedRunner):
                         terminal_count.pop(t, None)
 
                 resolved = ok | dead
-                pbar.n = min(counter.count(), n_items)
+                reporter.advance_to(counter.count())
                 pending = max(0, len(poll_ids) - len(resolved) - running)
-                pbar.set_postfix(ok=len(ok), failed=len(dead), run=running,
-                                 pending=pending, refresh=False)
-                pbar.refresh()
+                reporter.set_status(ok=len(ok), failed=len(dead), run=running, pending=pending)
                 if len(resolved) >= len(poll_ids):
                     break
                 try:
@@ -1444,7 +1453,8 @@ class SlurmRunner(_DistributedRunner):
         return states
 
     def reattach(self, tmp_folder: str, name: str = "reattach",
-                 pre_cleanup: Optional[Callable[[str], None]] = None) -> Any:
+                 pre_cleanup: Optional[Callable[[str], None]] = None,
+                 progress: ProgressLike = None) -> Any:
         """Reattach to a previously submitted run and finalize it.
 
         Picks a run back up from its manifest (e.g. after the orchestrating login-node
@@ -1456,6 +1466,7 @@ class SlurmRunner(_DistributedRunner):
             name: A short name for the progress display.
             pre_cleanup: Optional ``pre_cleanup(tmp)`` callback invoked right before the temp
                 folder is removed (forwarded to :meth:`_finalize`).
+            progress: The progress display; see :meth:`Runner.run`.
 
         Returns:
             The reducer result, ordered work-unit results, or ``None`` for a no-return run.
@@ -1491,7 +1502,8 @@ class SlurmRunner(_DistributedRunner):
                         f"Slurm job {job_id} is not known to the scheduler and the run did not "
                         f"complete. Inspect {tmp_folder} or resume it."
                     )
-                poll_states = self._poll(job_id, n_tasks, tmp_folder, name, task_ids=launch_ids)
+                poll_states = self._poll(job_id, n_tasks, tmp_folder, name, task_ids=launch_ids,
+                                         progress=progress)
                 accounting_path = self._persist_slurm_outcomes(
                     tmp_folder, attempt_number, job_id, launch_ids, poll_states
                 )

@@ -125,10 +125,10 @@ def test_output_path_written(tmp_path, rng):
     assert list(pd.read_csv(out)["label"]) == list(df["label"])
 
 
-def test_regionprops_verbose(rng, capsys):
+def test_regionprops_progress(rng, capsys):
     seg = _blobs((16, 20, 22), rng)
     table = bp.morphology.morphology(seg)
-    quiet = bp.morphology.regionprops(seg, table, verbose=False)
+    quiet = bp.morphology.regionprops(seg, table, progress=False)
     assert "regionprops" not in capsys.readouterr().err
     loud = bp.morphology.regionprops(seg, table)
     assert "regionprops" in capsys.readouterr().err

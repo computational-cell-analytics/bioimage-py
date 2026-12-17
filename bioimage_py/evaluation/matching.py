@@ -16,6 +16,7 @@ from typing import Dict, Optional, Sequence, Tuple, Union
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
+from ..progress import ProgressLike
 from ..runner.config import RunnerConfig
 from ..sources import SourceLike
 from ._common import build_table
@@ -189,6 +190,7 @@ def matching(
     job_type: str = "local",
     job_config: Optional[RunnerConfig] = None,
     mask: Optional[SourceLike] = None,
+    progress: ProgressLike = None,
 ) -> Dict[str, float]:
     """Compute object-matching scores between two segmentations.
 
@@ -204,12 +206,14 @@ def matching(
         job_type: Execution backend: one of ``"local"``, ``"subprocess"`` or ``"slurm"``.
         job_config: Backend configuration (a `RunnerConfig` / `SlurmConfig`).
         mask: Optional binary mask; voxels outside the mask are excluded.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         A mapping with keys ``precision``, ``recall``, ``segmentation_accuracy`` and ``f1``.
     """
     table = build_table(segmentation, groundtruth, num_workers=num_workers, block_shape=block_shape,
-                        job_type=job_type, job_config=job_config, mask=mask)
+                        job_type=job_type, job_config=job_config, mask=mask, progress=progress)
     return matching_scores(table, threshold=threshold, criterion=criterion, ignore_label=ignore_label)
 
 
@@ -225,6 +229,7 @@ def mean_segmentation_accuracy(
     job_type: str = "local",
     job_config: Optional[RunnerConfig] = None,
     mask: Optional[SourceLike] = None,
+    progress: ProgressLike = None,
 ) -> Union[float, Tuple[float, np.ndarray]]:
     """Compute the mean segmentation accuracy between two segmentations.
 
@@ -239,11 +244,13 @@ def mean_segmentation_accuracy(
         job_type: Execution backend: one of ``"local"``, ``"subprocess"`` or ``"slurm"``.
         job_config: Backend configuration (a `RunnerConfig` / `SlurmConfig`).
         mask: Optional binary mask; voxels outside the mask are excluded.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The mean segmentation accuracy, and (only if ``return_accuracies``) the per-threshold accuracies.
     """
     table = build_table(segmentation, groundtruth, num_workers=num_workers, block_shape=block_shape,
-                        job_type=job_type, job_config=job_config, mask=mask)
+                        job_type=job_type, job_config=job_config, mask=mask, progress=progress)
     return mean_segmentation_accuracy_scores(table, thresholds=thresholds, ignore_label=ignore_label,
                                              return_accuracies=return_accuracies)

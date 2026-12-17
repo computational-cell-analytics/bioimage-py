@@ -10,8 +10,8 @@ from typing import (TYPE_CHECKING, Any, Callable, Iterable, Iterator, List, Mapp
 
 from bioimage_cpp.utils import Blocking
 from threadpoolctl import ThreadpoolController
-from tqdm import tqdm
 
+from ..progress import ProgressLike, progress_bar
 from ..sources.base import Source
 from ..sources.dispatch import SourceLike, as_source
 from ..util import (ComputeFn, derive_block_shape, get_blocking, group_blocks_by_shard,
@@ -165,6 +165,7 @@ class Runner(ABC):
         resume_from: Optional[str] = None,
         reducer: Optional[Reducer[Any, Any, Any]] = None,
         reduction_batch_size: Optional[int] = None,
+        progress: ProgressLike = None,
     ) -> Any:
         """Run ``function`` block-wise over the inputs/outputs.
 
@@ -178,7 +179,7 @@ class Runner(ABC):
             num_workers: Number of parallel workers / tasks.
             block_ids: Restrict processing to these blocks (for re-running failures).
             has_return_val: Whether ``function`` returns a value to collect.
-            name: A short name for progress display.
+            name: A short name for the progress display and the distributed jobs.
             roi: Region of interest to restrict the blocking to.
             pre_cleanup: Optional callback ``pre_cleanup(tmp_folder)`` invoked on the
                 orchestrating process with the job temp folder right before it is deleted
@@ -197,6 +198,9 @@ class Runner(ABC):
                 requires ``has_return_val=True`` and does not support output arrays.
             reduction_batch_size: Logical results per durable reducer batch. The default is
                 1,000 when ``reducer`` is set.
+            progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows
+                nothing, and a `bioimage_py.progress.Progress` object receives the reports in
+                place of a bar.
 
         Returns:
             The reducer result when ``reducer`` is set. Otherwise, returns the ordered
@@ -206,7 +210,8 @@ class Runner(ABC):
             if block_ids is not None:
                 raise ValueError("resume_from and block_ids are mutually exclusive; resume_from "
                                  "re-runs the original partition's un-done blocks.")
-            return self._resume_entry(resume_from, name=name, pre_cleanup=pre_cleanup)
+            return self._resume_entry(resume_from, name=name, pre_cleanup=pre_cleanup,
+                                      progress=progress)
 
         inputs = [as_source(i) for i in inputs]
         outputs = [as_source(o) for o in outputs]
@@ -259,7 +264,7 @@ class Runner(ABC):
             blocking=blocking, block_ids=work, halo=halo_n,
             has_return_val=has_return_val, num_workers=num_workers, name=name,
             shape=tuple(domain.shape), block_shape=block_shape, roi=roi,
-            pre_cleanup=pre_cleanup, reducer=reducer,
+            pre_cleanup=pre_cleanup, reducer=reducer, progress=progress,
         )
         return results if has_return_val else None
 
@@ -276,6 +281,7 @@ class Runner(ABC):
         resume_from: Optional[str] = None,
         reducer: Optional[Reducer[Any, Any, Any]] = None,
         reduction_batch_size: Optional[int] = None,
+        progress: ProgressLike = None,
     ) -> Any:
         """Map ``function(index)`` over item indices in parallel, across any backend.
 
@@ -293,7 +299,7 @@ class Runner(ABC):
                 ``range(n_items)``.
             num_workers: Number of parallel workers / tasks.
             has_return_val: Whether ``function`` returns a value to collect.
-            name: A short name for progress display.
+            name: A short name for the progress display and the distributed jobs.
             pre_cleanup: Optional ``pre_cleanup(tmp_folder)`` callback (distributed backends
                 only); see :meth:`run`.
             resume_from: Distributed backends only; the preserved temp folder of a failed run
@@ -303,6 +309,9 @@ class Runner(ABC):
                 requires ``has_return_val=True``.
             reduction_batch_size: Logical results per durable reducer batch. The default is
                 1,000 when ``reducer`` is set.
+            progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows
+                nothing, and a `bioimage_py.progress.Progress` object receives the reports in
+                place of a bar.
 
         Returns:
             The reducer result when ``reducer`` is set. Otherwise, returns the ordered
@@ -315,7 +324,8 @@ class Runner(ABC):
             if item_ids is not None:
                 raise ValueError("resume_from and item_ids are mutually exclusive; resume_from "
                                  "re-runs the original partition's un-done items.")
-            return self._resume_entry(resume_from, name=name, pre_cleanup=pre_cleanup)
+            return self._resume_entry(resume_from, name=name, pre_cleanup=pre_cleanup,
+                                      progress=progress)
 
         if item_ids is None:
             if n_items is None:
@@ -336,7 +346,7 @@ class Runner(ABC):
         results = self._execute_map(
             function=function, item_ids=work, has_return_val=has_return_val,
             num_workers=num_workers, name=name, pre_cleanup=pre_cleanup,
-            reducer=reducer,
+            reducer=reducer, progress=progress,
         )
         return results if has_return_val else None
 
@@ -353,6 +363,7 @@ class Runner(ABC):
         pre_cleanup: Optional[Callable[[str], None]] = None,
         resume_from: Optional[str] = None,
         result_sink: Optional["TableDataset"] = None,
+        progress: ProgressLike = None,
     ) -> Any:
         """Map ``function(batch)`` over deterministic contiguous batches.
 
@@ -369,17 +380,21 @@ class Runner(ABC):
                 ``batch_size``; ``(0,)`` represents empty work.
             num_workers: The local concurrency or distributed task throttle.
             has_return_val: Collect one ordered result per batch when true.
-            name: A short progress display name.
+            name: A short name for the progress display and the distributed jobs.
             pre_cleanup: Distributed success callback. See :meth:`run`.
             resume_from: A preserved distributed run folder.
             result_sink: A table dataset that receives one typed part per batch.
+            progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows
+                nothing, and a `bioimage_py.progress.Progress` object receives the reports in
+                place of a bar.
 
         Returns:
             A table dataset when ``result_sink`` is set. Otherwise, returns one result per
             batch when ``has_return_val`` is true, or ``None``.
         """
         if resume_from is not None:
-            return self._resume_entry(resume_from, name=name, pre_cleanup=pre_cleanup)
+            return self._resume_entry(resume_from, name=name, pre_cleanup=pre_cleanup,
+                                      progress=progress)
         if batch_boundaries is None:
             if n_items is None:
                 raise ValueError("map_batches() requires n_items.")
@@ -410,12 +425,13 @@ class Runner(ABC):
         results = self._execute_batches(
             function=function, batches=batches, has_return_val=has_return_val,
             num_workers=num_workers, name=name, pre_cleanup=pre_cleanup,
-            result_sink=result_sink,
+            result_sink=result_sink, progress=progress,
         )
         return results if has_return_val or result_sink is not None else None
 
     def _resume_entry(self, tmp_folder: str, *, name: str,
-                      pre_cleanup: Optional[Callable[[str], None]]) -> Any:
+                      pre_cleanup: Optional[Callable[[str], None]],
+                      progress: ProgressLike = None) -> Any:
         """Resume a failed run from its temp folder; overridden by distributed runners.
 
         The local runner keeps no temp folder, so resuming is not possible here.
@@ -476,6 +492,7 @@ class Runner(ABC):
         roi: Optional[Tuple[slice, ...]],
         pre_cleanup: Optional[Callable[[str], None]] = None,
         reducer: Optional[Reducer[Any, Any, Any]] = None,
+        progress: ProgressLike = None,
     ) -> Any:
         """Execute the per-block function and return its collected result."""
         ...
@@ -491,6 +508,7 @@ class Runner(ABC):
         name: str,
         pre_cleanup: Optional[Callable[[str], None]] = None,
         reducer: Optional[Reducer[Any, Any, Any]] = None,
+        progress: ProgressLike = None,
     ) -> Any:
         """Execute ``function(index)`` and return its collected result."""
         ...
@@ -506,6 +524,7 @@ class Runner(ABC):
         name: str,
         pre_cleanup: Optional[Callable[[str], None]] = None,
         result_sink: Optional["TableDataset"] = None,
+        progress: ProgressLike = None,
     ) -> Any:
         """Execute ``function(batch)`` over a deterministic batch plan."""
         ...
@@ -532,6 +551,7 @@ class LocalRunner(Runner):
         roi: Optional[Tuple[slice, ...]],
         pre_cleanup: Optional[Callable[[str], None]] = None,
         reducer: Optional[Reducer[Any, Any, Any]] = None,
+        progress: ProgressLike = None,
     ) -> Any:
         def call_one(bid: int) -> Any:
             return run_block(function, blocking, bid, inputs, outputs, mask, halo)
@@ -541,6 +561,7 @@ class LocalRunner(Runner):
                 raise TypeError("Reducer execution requires a reduction batch plan.")
             return self._run_reduction_pool(
                 block_ids, call_one, reducer, num_workers, name, unit="block",
+                progress=progress,
             )
 
         shard_shapes = [output.shards for output in outputs if output.shards is not None]
@@ -554,7 +575,7 @@ class LocalRunner(Runner):
                 maybe_warn_imbalance(loads, num_workers, routing.n_components, name)
             return self._run_assignment_pool(
                 block_ids, assignments, call_one, num_workers, name,
-                has_return_val=has_return_val, unit="block",
+                has_return_val=has_return_val, unit="block", progress=progress,
             )
 
         groups = group_blocks_by_shard(blocking, outputs, block_ids)
@@ -563,11 +584,11 @@ class LocalRunner(Runner):
                                  len(groups), name)
             return self._run_legacy_groups(
                 groups, block_ids, call_one, num_workers, name,
-                has_return_val=has_return_val, unit="block",
+                has_return_val=has_return_val, unit="block", progress=progress,
             )
         return self._run_pool(
             block_ids, call_one, num_workers, name,
-            has_return_val=has_return_val, unit="block",
+            has_return_val=has_return_val, unit="block", progress=progress,
         )
 
     def _execute_map(
@@ -580,17 +601,18 @@ class LocalRunner(Runner):
         name: str,
         pre_cleanup: Optional[Callable[[str], None]] = None,
         reducer: Optional[Reducer[Any, Any, Any]] = None,
+        progress: ProgressLike = None,
     ) -> Any:
         if reducer is not None:
             if not isinstance(item_ids, ReductionBatchPlan):
                 raise TypeError("Reducer execution requires a reduction batch plan.")
             return self._run_reduction_pool(
                 item_ids, lambda item_id: function(int(item_id)), reducer,
-                num_workers, name, unit="item",
+                num_workers, name, unit="item", progress=progress,
             )
         return self._run_pool(
             item_ids, lambda item_id: function(int(item_id)), num_workers, name,
-            has_return_val=has_return_val, unit="item",
+            has_return_val=has_return_val, unit="item", progress=progress,
         )
 
     def _execute_batches(
@@ -603,6 +625,7 @@ class LocalRunner(Runner):
         name: str,
         pre_cleanup: Optional[Callable[[str], None]] = None,
         result_sink: Optional["TableDataset"] = None,
+        progress: ProgressLike = None,
     ) -> Any:
         if result_sink is not None:
             execution_error = None
@@ -610,6 +633,7 @@ class LocalRunner(Runner):
                 self._run_pool(
                     batches, lambda batch: result_sink._run_batch(function, batch),
                     num_workers, name, has_return_val=False, unit="batch",
+                    progress=progress,
                 )
             except RunnerError as error:
                 execution_error = error
@@ -629,7 +653,7 @@ class LocalRunner(Runner):
                 ) from error
         return self._run_pool(
             batches, function, num_workers, name, has_return_val=has_return_val,
-            unit="batch",
+            unit="batch", progress=progress,
         )
 
     @staticmethod
@@ -641,6 +665,7 @@ class LocalRunner(Runner):
         name: str,
         *,
         unit: str,
+        progress: ProgressLike = None,
     ) -> Any:
         """Reduce batches locally with deterministic, bounded collection."""
         worker_count = max(1, int(num_workers))
@@ -667,7 +692,7 @@ class LocalRunner(Runner):
 
         with futures.ThreadPoolExecutor(worker_count) as executor:
             submit(executor)
-            with tqdm(total=plan.n_items, desc=name or None, disable=not name) as progress:
+            with progress_bar(plan.n_items, name, progress, unit=unit) as reporter:
                 while pending:
                     batch, future = pending.pop(next_merge)
                     try:
@@ -680,7 +705,7 @@ class LocalRunner(Runner):
                     else:
                         if first_error is None:
                             accumulator = reducer.merge(accumulator, batch_accumulator)
-                        progress.update(batch.size)
+                        reporter.update(batch.size)
                     next_merge += 1
                     submit(executor)
 
@@ -700,7 +725,8 @@ class LocalRunner(Runner):
 
     @staticmethod
     def _run_pool(work: WorkSpec, call_one: Callable[[Any], Any], num_workers: int,
-                  name: str, *, has_return_val: bool, unit: str) -> Optional[List[Any]]:
+                  name: str, *, has_return_val: bool, unit: str,
+                  progress: ProgressLike = None) -> Optional[List[Any]]:
         """Run scalar work with a bounded pending-future window."""
         worker_count = max(1, int(num_workers))
         pending_limit = 2 * worker_count
@@ -726,7 +752,8 @@ class LocalRunner(Runner):
         total = work.n_items if is_batch_plan(work) else len(work)
         with futures.ThreadPoolExecutor(worker_count) as executor:
             submit(executor)
-            with tqdm(total=total, desc=name or None, disable=not name) as progress:
+            bar_unit = "item" if is_batch_plan(work) else unit  # a batch plan counts its items
+            with progress_bar(total, name, progress, unit=bar_unit) as reporter:
                 while pending:
                     done, _ = futures.wait(pending, return_when=futures.FIRST_COMPLETED)
                     for future in done:
@@ -741,7 +768,7 @@ class LocalRunner(Runner):
                         else:
                             if results is not None:
                                 results[position] = result
-                            progress.update(logical_size(value))
+                            reporter.update(logical_size(value))
                     submit(executor)
 
         if failed_positions or next_position < len(work):
@@ -785,6 +812,7 @@ class LocalRunner(Runner):
         *,
         has_return_val: bool,
         unit: str,
+        progress: ProgressLike = None,
     ) -> Optional[List[Any]]:
         """Run compact multi-item assignments with bounded pending futures."""
         worker_count = max(1, int(num_workers))
@@ -819,7 +847,7 @@ class LocalRunner(Runner):
 
         with futures.ThreadPoolExecutor(worker_count) as executor:
             submit(executor)
-            with tqdm(total=len(work), desc=name or None, disable=not name) as progress:
+            with progress_bar(len(work), name, progress, unit=unit) as reporter:
                 while pending:
                     done, _ = futures.wait(pending, return_when=futures.FIRST_COMPLETED)
                     for future in done:
@@ -835,7 +863,7 @@ class LocalRunner(Runner):
                                 first_error = error
                         completed = (assignment_length(assignment) if failed_offset is None
                                      else failed_offset)
-                        progress.update(completed)
+                        reporter.update(completed)
                     submit(executor)
 
         if next_assignment < len(assignments):
@@ -870,6 +898,7 @@ class LocalRunner(Runner):
         *,
         has_return_val: bool,
         unit: str,
+        progress: ProgressLike = None,
     ) -> Optional[List[Any]]:
         positions: dict[int, List[int]] = {}
         for position, value in enumerate(work):
@@ -887,7 +916,7 @@ class LocalRunner(Runner):
 
         return cls._run_assignment_pool(
             work, LegacyAssignments(), call_one, num_workers, name,
-            has_return_val=has_return_val, unit=unit,
+            has_return_val=has_return_val, unit=unit, progress=progress,
         )
 
 

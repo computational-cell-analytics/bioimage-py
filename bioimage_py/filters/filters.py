@@ -10,6 +10,7 @@ from typing import Optional, Sequence, Tuple, Union
 import bioimage_cpp as bic
 import numpy as np
 
+from ..progress import ProgressLike
 from ..runner import get_runner
 from ..runner.config import RunnerConfig
 from ..sources import Source, SourceLike, as_source
@@ -127,6 +128,7 @@ def apply_filter(
     mask: Optional[SourceLike] = None,
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
+    progress: ProgressLike = None,
 ) -> SourceLike:
     """Apply a (gaussian-family) filter block-wise.
 
@@ -155,6 +157,8 @@ def apply_filter(
         resume_from: Distributed only; the preserved temp folder of a failed run to resume (see
             ``runner.run``); the missing blocks are written into ``output``. Mutually exclusive
             with ``block_ids``.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The output array (the provided ``output``, or a newly allocated numpy array).
@@ -199,7 +203,7 @@ def apply_filter(
     runner = get_runner(job_type, job_config)
     runner.run(compute, [input], outputs=[out], halo=halo, block_shape=block_shape,
                mask=mask, num_workers=num_workers, block_ids=block_ids, resume_from=resume_from,
-               name=filter_name)
+               name=filter_name, progress=progress)
     return out_array
 
 
@@ -214,7 +218,8 @@ def gaussian_smoothing(input: SourceLike, sigma: Sigma, output: Optional[SourceL
         output: The output array to write into. Optional for local execution — a numpy array
             is allocated and returned if omitted; **required** for distributed execution.
         **kwargs: Additional keyword arguments forwarded to :func:`apply_filter` (``block_shape``,
-            ``job_type``, ``job_config``, ``num_workers``, ``mask``, ``block_ids``, ``resume_from``).
+            ``job_type``, ``job_config``, ``num_workers``, ``mask``, ``block_ids``, ``resume_from``,
+            ``progress``).
 
     Returns:
         The output array (the provided ``output``, or a newly allocated numpy array).
@@ -233,7 +238,8 @@ def gaussian_gradient_magnitude(input: SourceLike, sigma: Sigma,
         output: The output array to write into. Optional for local execution — a numpy array
             is allocated and returned if omitted; **required** for distributed execution.
         **kwargs: Additional keyword arguments forwarded to :func:`apply_filter` (``block_shape``,
-            ``job_type``, ``job_config``, ``num_workers``, ``mask``, ``block_ids``, ``resume_from``).
+            ``job_type``, ``job_config``, ``num_workers``, ``mask``, ``block_ids``, ``resume_from``,
+            ``progress``).
 
     Returns:
         The output array (the provided ``output``, or a newly allocated numpy array).
@@ -252,7 +258,8 @@ def laplacian_of_gaussian(input: SourceLike, sigma: Sigma, output: Optional[Sour
         output: The output array to write into. Optional for local execution — a numpy array
             is allocated and returned if omitted; **required** for distributed execution.
         **kwargs: Additional keyword arguments forwarded to :func:`apply_filter` (``block_shape``,
-            ``job_type``, ``job_config``, ``num_workers``, ``mask``, ``block_ids``, ``resume_from``).
+            ``job_type``, ``job_config``, ``num_workers``, ``mask``, ``block_ids``, ``resume_from``,
+            ``progress``).
 
     Returns:
         The output array (the provided ``output``, or a newly allocated numpy array).

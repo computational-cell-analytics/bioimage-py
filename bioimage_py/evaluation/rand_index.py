@@ -9,6 +9,7 @@ from typing import Optional, Sequence, Tuple
 
 import numpy as np
 
+from ..progress import ProgressLike
 from ..runner.config import RunnerConfig
 from ..sources import SourceLike
 from ._common import build_table
@@ -51,6 +52,7 @@ def rand_index(
     job_type: str = "local",
     job_config: Optional[RunnerConfig] = None,
     mask: Optional[SourceLike] = None,
+    progress: ProgressLike = None,
 ) -> Tuple[float, float]:
     """Compute the adapted rand error and the rand index between two segmentations.
 
@@ -64,11 +66,13 @@ def rand_index(
         job_type: Execution backend: one of ``"local"``, ``"subprocess"`` or ``"slurm"``.
         job_config: Backend configuration (a `RunnerConfig` / `SlurmConfig`).
         mask: Optional binary mask; voxels outside the mask are excluded.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The adapted rand error and the rand index.
     """
     table = build_table(segmentation, groundtruth, ignore_seg=ignore_seg, ignore_gt=ignore_gt,
                         num_workers=num_workers, block_shape=block_shape, job_type=job_type,
-                        job_config=job_config, mask=mask)
+                        job_config=job_config, mask=mask, progress=progress)
     return rand_scores(table)

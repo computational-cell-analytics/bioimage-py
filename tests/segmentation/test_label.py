@@ -16,19 +16,24 @@ def assert_same_partition(a, b):
     assert len(np.unique(pairs[:, 1])) == len(pairs), "b-label split across a-labels"
 
 
-@pytest.mark.parametrize("shape,block_shape", [
-    ((37, 41), (16, 16)),
-    ((64, 64), (13, 17)),     # non-divisible
-    ((20, 23, 19), (8, 8, 8)),
+@pytest.mark.parametrize("shape,block_shape,connectivity", [
+    ((37, 41), (16, 16), 1),
+    ((37, 41), (16, 16), 2),
+    ((64, 64), (13, 17), 1),     # non-divisible
+    ((64, 64), (13, 17), 2),
+    ((20, 23, 19), (8, 8, 8), 1),
+    ((20, 23, 19), (8, 8, 8), 2),
+    ((20, 23, 19), (8, 8, 8), 3),
 ])
 @pytest.mark.parametrize("nw,job_type", [(1, "local"), (4, "local"), (3, "subprocess")])
-def test_label_parity(shape, block_shape, nw, job_type, zarr_factory, rng):
+def test_label_parity(shape, block_shape, connectivity, nw, job_type, zarr_factory, rng):
     binary = (rng.random(shape) > 0.6).astype("uint8")
-    ref = bic.segmentation.label(binary.astype(bool), connectivity=1)
+    ref = bic.segmentation.label(binary.astype(bool), connectivity=connectivity)
 
     zb = zarr_factory(binary, chunks=block_shape)
     out = zarr_factory(shape=shape, chunks=block_shape, dtype="uint64", fill=0)
-    bp.segmentation.label(zb, out, block_shape=block_shape, num_workers=nw, job_type=job_type)
+    bp.segmentation.label(zb, out, connectivity=connectivity, block_shape=block_shape, num_workers=nw,
+                          job_type=job_type)
     result = out[:]
 
     assert_same_partition(result, ref)
@@ -59,11 +64,59 @@ def test_label_mask(zarr_factory, rng):
     assert_same_partition(result, ref)
 
 
-def test_high_connectivity_blockwise_raises(zarr_factory, rng):
-    zb = zarr_factory((rng.random((32, 32)) > 0.5).astype("uint8"), chunks=(16, 16))
-    out = zarr_factory(shape=(32, 32), chunks=(16, 16), dtype="uint64", fill=0)
-    with pytest.raises(NotImplementedError, match="connectivity=1"):
-        bp.segmentation.label(zb, out, connectivity=2, block_shape=(16, 16), num_workers=2)
+# Foreground densities near the site-percolation threshold of each connectivity. Components are
+# then large and cross many block borders, edges and corners.
+@pytest.mark.parametrize("shape,block_shape,connectivity,density", [
+    ((97, 83), (16, 16), 1, 0.59),
+    ((97, 83), (16, 16), 2, 0.41),
+    ((97, 83), (13, 17), 2, 0.41),
+    ((30, 27, 29), (8, 8, 8), 1, 0.31),
+    ((30, 27, 29), (8, 8, 8), 2, 0.14),
+    ((30, 27, 29), (8, 8, 8), 3, 0.10),
+    ((30, 27, 29), (7, 9, 8), 3, 0.10),
+])
+def test_label_connectivity_percolation(shape, block_shape, connectivity, density, rng):
+    binary = rng.random(shape) < density
+    ref = bic.segmentation.label(binary, connectivity=connectivity)
+    result = bp.segmentation.label(binary, connectivity=connectivity, block_shape=block_shape,
+                                   num_workers=4)
+    assert_same_partition(result, ref)
+    assert int(result.max()) == int(ref.max())
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_label_diagonal_through_block_corner(ndim):
+    # The line crosses block borders only at block corners, so it has no face neighbors there.
+    size = 32
+    binary = np.zeros((size,) * ndim, dtype=bool)
+    index = np.arange(size)
+    binary[(index,) * ndim] = True
+    block_shape = (8,) * ndim
+
+    full = bp.segmentation.label(binary, connectivity=ndim, block_shape=block_shape, num_workers=2)
+    assert int(full.max()) == 1
+    assert np.array_equal(full != 0, binary)
+
+    orthogonal = bp.segmentation.label(binary, connectivity=1, block_shape=block_shape, num_workers=2)
+    assert int(orthogonal.max()) == size
+
+    if ndim == 3:
+        # The voxels of a body diagonal differ along three axes, so they are no edge neighbors.
+        edge = bp.segmentation.label(binary, connectivity=2, block_shape=block_shape, num_workers=2)
+        assert int(edge.max()) == size
+
+
+def test_label_mask_full_connectivity(zarr_factory, rng):
+    binary = (rng.random((40, 40)) > 0.55).astype("uint8")
+    mask = np.zeros((40, 40), dtype="uint8")
+    mask[5:33, 7:35] = 1
+    ref = bic.segmentation.label(binary.astype(bool) & mask.astype(bool), connectivity=2)
+    zb = zarr_factory(binary, chunks=(16, 16))
+    out = zarr_factory(shape=binary.shape, chunks=(16, 16), dtype="uint64", fill=0)
+    bp.segmentation.label(zb, out, connectivity=2, block_shape=(16, 16), num_workers=4, mask=mask)
+    result = out[:]
+    assert np.all(result[~mask.astype(bool)] == 0)
+    assert_same_partition(result, ref)
 
 
 def test_direct_full_connectivity(rng):

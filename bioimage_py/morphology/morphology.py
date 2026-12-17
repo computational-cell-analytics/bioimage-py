@@ -21,6 +21,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from ..progress import ProgressLike
 from ..runner import get_runner
 from ..runner._diagnostics import load_manifest
 from ..runner._work import RegularBatchPlan
@@ -689,6 +690,7 @@ def _file_backed_morphology(
     block_ids: Optional[Sequence[int]],
     resume_from: Optional[str],
     pre_cleanup: Optional[Callable[[str], None]],
+    progress: ProgressLike = None,
 ) -> TableDataset:
     for name, value in (("blocks_per_batch", blocks_per_batch),
                         ("label_partition_size", label_partition_size)):
@@ -813,6 +815,7 @@ def _file_backed_morphology(
                 pre_cleanup=pre_cleanup,
                 resume_from=(resume_from if sink_path == partial_path else None),
                 result_sink=partial,
+                progress=progress,
             )
         finally:
             del context["block_ids"]
@@ -845,6 +848,7 @@ def _file_backed_morphology(
         pre_cleanup=pre_cleanup,
         resume_from=(resume_from if sink_path == output_path else None),
         result_sink=final,
+        progress=progress,
     )
     final.validate()
     shutil.rmtree(work_dir)
@@ -865,6 +869,8 @@ def morphology(
     blocks_per_batch: int = 1_000,
     label_partition_size: int = 1_000_000,
     provenance: Optional[Mapping[str, Any]] = None,
+    *,
+    progress: ProgressLike = None,
 ) -> Union["pd.DataFrame", TableDataset]:
     """Compute per-label morphology (size, center of mass, bounding box) of a labeled volume.
 
@@ -898,6 +904,8 @@ def morphology(
         blocks_per_batch: Image blocks per durable partial-table batch.
         label_partition_size: Maximum label span reduced by one final-table batch.
         provenance: Optional canonical-JSON metadata included in the dataset identity.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         A pandas DataFrame when ``output_table`` is absent. Otherwise, a `TableDataset` with the
@@ -926,6 +934,7 @@ def morphology(
             block_ids=block_ids,
             resume_from=resume_from,
             pre_cleanup=pre_cleanup,
+            progress=progress,
         )
     if provenance is not None:
         raise ValueError("provenance requires output_table.")
@@ -938,7 +947,7 @@ def morphology(
         results = runner.run(_morphology_block, [input], num_workers=num_workers,
                              block_shape=block_shape, mask=mask, block_ids=block_ids,
                              resume_from=resume_from, has_return_val=True, name="morphology",
-                             pre_cleanup=pre_cleanup)
+                             pre_cleanup=pre_cleanup, progress=progress)
         tables = [r for r in results if r is not None]
 
     return _to_dataframe(*_merge_tables(tables, ndim), ndim)

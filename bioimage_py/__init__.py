@@ -11,6 +11,7 @@ The functionality will be extended soon; the implementation of seamlessly switch
 from . import evaluation, filters, graph, io, morphology, operations, segmentation, stats, tables  # noqa: F401
 from .copy import copy
 from .downsample import downsample
+from .progress import Progress, ProgressLike, progress_bar
 from .runner import SlurmConfig, config_file_path, get_runner, write_slurm_config
 from .sources import (TensorStorePrecomputedSource, as_source, open_cloudvolume, open_source,
                       open_tensorstore_precomputed, open_webknossos)
@@ -31,6 +32,9 @@ __all__ = [
     "tables",
     "copy",
     "downsample",
+    "Progress",
+    "ProgressLike",
+    "progress_bar",
     "get_runner",
     "SlurmConfig",
     "config_file_path",

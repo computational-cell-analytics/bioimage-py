@@ -32,6 +32,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import bioimage_cpp as bic
 import numpy as np
 
+from ..progress import ProgressLike
 from ..sources import Source, SourceSpec, as_source, from_spec
 from ..util import BlockDescriptor, ComputeFn, full_roi, to_roi
 
@@ -357,7 +358,8 @@ def solve_subproblems_distributed(runner, graph, costs: np.ndarray, segmentation
                                   halo: Optional[Sequence[int]], internal_solver: str,
                                   num_workers: int, job_type: str, tmp_dir: Optional[str],
                                   name: str, lifted_uv_ids: Optional[np.ndarray] = None,
-                                  lifted_costs: Optional[np.ndarray] = None) -> np.ndarray:
+                                  lifted_costs: Optional[np.ndarray] = None,
+                                  progress: ProgressLike = None) -> np.ndarray:
     """Run the per-block sub-problem solves (map) and reduce them to a base-edge merge mask.
 
     Returns a boolean mask over ``graph`` edges: ``True`` where the edge is kept (merged), ``False``
@@ -385,7 +387,7 @@ def solve_subproblems_distributed(runner, graph, costs: np.ndarray, segmentation
                                 labels_handle, internal_solver, has_halo, lifted_handles)
     results: List[Optional[np.ndarray]] = runner.run(
         compute, [segmentation_src], outputs=[], block_shape=block_shape, halo=halo,
-        num_workers=num_workers, has_return_val=True, name=name,
+        num_workers=num_workers, has_return_val=True, name=name, progress=progress,
     )
 
     cut = np.zeros(n_edges, dtype=bool)

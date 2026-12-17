@@ -38,7 +38,10 @@ The package lives in `bioimage_py/`:
   reads through a halo and delegates interpolation to `bioimage_cpp.transformation`).
 - `stats/`, `filters/`, `segmentation/`, `morphology/` — the operations (`stats.max/min/mean/std`,
   `filters.apply_filter` + the gaussian family, `segmentation.label` + `segmentation.watershed`,
-  `morphology.morphology` + `morphology.regionprops`). `segmentation/relabel.py` holds `relabel`
+  `morphology.morphology` + `morphology.regionprops`). `segmentation.label` supports each
+  `connectivity` in `[1, ndim]` block-wise: stage 2 reads the two-voxel slab across each lower block
+  face, extends it by one voxel along the in-face axes for `connectivity > 1`, and pairs the diagonal
+  neighbors too (this also covers block edges and corners). `segmentation/relabel.py` holds `relabel`
   (applies an externally-supplied labeling — a `{old_id: new_id}` dict or a dense 1D array/source —
   to a segmentation block-wise, in place by default; a numpy labeling array is persisted to a temp
   zarr under the runner temp root for distributed backends, cleaned on success via `pre_cleanup`,
@@ -82,6 +85,10 @@ The package lives in `bioimage_py/`:
   runner dispatch).
 - `downsample.py` — `downsample` (block-wise downsampling; wraps the input in a `ResizedSource` at the
   downscaled shape and reuses `_copy_source`).
+- `progress.py` — the shared progress display: the `Progress` protocol (`start(total, name)` /
+  `update(increment)`), `ProgressLike`, and the `progress_bar` context manager that yields a
+  `ProgressReporter` (`update` / `advance_to` / `set_status`). It is the only module that creates a bar
+  (`napari.utils.progress` on the main thread if napari is loaded, otherwise `tqdm`).
 - `util.py` — shared helpers: `to_roi`, `get_blocking`, `derive_block_shape`, `sigma_to_halo`,
   `downscale_shape`, `check_rerun_args`, the direct-fast-path trio `is_direct` / `check_direct` /
   `full_roi`, and the `BlockDescriptor` / `ComputeFn` type aliases.
@@ -128,6 +135,13 @@ Conventions (follow these):
   `relabel` itself). `relabel_consecutive` derives its `{old_id: new_id}` mapping and delegates the write to
   `relabel` (kept as a dict, not a dense array, so it stays memory-safe for sparse/large input id
   spaces — the case it is most often used to compact). `bioimage_cpp` has no dense-array `take`.
+- Every block-wise op takes `progress: ProgressLike = None` as its last parameter and forwards it to each
+  runner call and each nested op call. Do not create a `tqdm` bar in an op or a runner; use
+  `progress.progress_bar`. `None`/`True` shows a bar, `False` shows nothing, a `Progress` object receives
+  the reports. The runners report on the calling thread only (the subprocess and slurm runners poll the
+  task journals there), so a GUI callback is safe. `name` labels the bar and the jobs; it does not switch
+  the display on or off. The direct fast path reports nothing. Never capture `progress` in a per-block
+  closure or put it into the payload.
 - numpy arrays are local-only (their `to_spec()` raises); distributed backends need a reopenable source.
 - A `Source` exposes a `writable` property (default `True`; `False` for wrappers, read-only `FileSource`s,
   read-only `TensorStorePrecomputedSource`s, and `WebKnossosSource`). The distributed runner rejects

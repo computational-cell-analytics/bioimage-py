@@ -27,6 +27,7 @@ from typing import Callable, List, Optional, Sequence, Tuple, Union
 import bioimage_cpp as bic
 import numpy as np
 
+from ..progress import ProgressLike
 from ..runner import get_runner
 from ..runner.config import RunnerConfig
 from ..sources import Source, SourceLike, as_source, capture_source, resolve_source
@@ -333,6 +334,7 @@ def stitch_tiled_segmentation(
     num_workers: int = 1,
     job_type: str = "local",
     job_config: Optional[RunnerConfig] = None,
+    progress: ProgressLike = None,
 ) -> SourceLike:
     """Stitch a segmentation that is already split into tiles with unique ids per tile.
 
@@ -355,6 +357,8 @@ def stitch_tiled_segmentation(
             backends) for the overlap-counting phase.
         job_type: Execution backend: one of ``"local"``, ``"subprocess"`` or ``"slurm"``.
         job_config: Backend configuration (a `RunnerConfig` / `SlurmConfig`).
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The output array with merged labels.
@@ -370,7 +374,7 @@ def stitch_tiled_segmentation(
     runner = get_runner(job_type, job_config)
     overlap_fn = _make_tiled_overlap(shape, tile_shape, int(overlap), ndim)
     results = runner.run(overlap_fn, [segmentation], block_shape=tile_shape, num_workers=num_workers,
-                         has_return_val=True, name="stitch-overlaps")
+                         has_return_val=True, name="stitch-overlaps", progress=progress)
     uv, frac = _collect_edges(results)
 
     seg = src[full_roi(ndim)]
@@ -395,6 +399,7 @@ def stitch_segmentation(
     job_type: str = "local",
     job_config: Optional[RunnerConfig] = None,
     return_before_stitching: bool = False,
+    progress: ProgressLike = None,
 ) -> Union[SourceLike, Tuple[SourceLike, np.ndarray]]:
     """Run a segmentation function tile-wise and stitch the results based on overlap.
 
@@ -428,6 +433,8 @@ def stitch_segmentation(
         job_config: Backend configuration (a `RunnerConfig` / `SlurmConfig`). For distributed
             backends a temporary per-tile store is created under ``job_config.tmp_root``.
         return_before_stitching: Also return the (relabeled) pre-stitch segmentation, for debugging.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The output array with the stitched segmentation, or ``(output, pre_stitch)`` if
@@ -463,7 +470,7 @@ def stitch_segmentation(
                                ndim, in_ndim)
         id_results = runner.run(stage1, [], outputs=[out_array], block_shape=tile_shape,
                                 halo=tile_overlap, num_workers=num_workers, has_return_val=True,
-                                name="stitch-segment")
+                                name="stitch-segment", progress=progress)
         id_arrays = [a for a in id_results if a is not None and len(a)]
         real = (np.unique(np.concatenate(id_arrays)) if id_arrays
                 else np.zeros((0,), dtype="uint64"))
@@ -477,12 +484,13 @@ def stitch_segmentation(
         # node-label writer (relabel). output=out_array keeps it in place (no copy for a numpy output).
         if real.size:
             relabel(out_array, mapping, output=out_array, block_shape=tile_shape,
-                    job_type=job_type, job_config=job_config, num_workers=num_workers)
+                    job_type=job_type, job_config=job_config, num_workers=num_workers, progress=progress)
 
         # Stage 3: count object overlaps in the halo bands, reading haloed tiles from the store.
         overlap_fn = _make_seg_overlap(shape, tile_shape, tile_overlap, store_handle, ndim)
         ov_results = runner.run(overlap_fn, [out_array], block_shape=tile_shape,
-                                num_workers=num_workers, has_return_val=True, name="stitch-overlaps")
+                                num_workers=num_workers, has_return_val=True, name="stitch-overlaps",
+                                progress=progress)
     finally:
         store_cleanup()
 
