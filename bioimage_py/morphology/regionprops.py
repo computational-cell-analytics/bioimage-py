@@ -23,7 +23,6 @@ from ..tables import (
     _describe_parquet_input,
     _iter_parquet_rows,
     _persist_parquet_input_layout,
-    _read_parquet_rows,
 )
 from ..util import check_rerun_args
 from ._table_utils import overlapping_paths, resolve_source, source_identity
@@ -828,7 +827,7 @@ def _file_backed_regionprops(
         raise ValueError("The resumed run uses an incompatible table result sink.")
 
     ctx = {
-        "seg": seg_spec,
+        "seg": src if job_type == "local" else seg_spec,
         "table": table_descriptor,
         "resolution": tuple(float(value) for value in resolution),
         "axes": axes,

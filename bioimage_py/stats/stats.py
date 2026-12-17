@@ -1,7 +1,7 @@
 """Block-wise statistics with bounded associative reducers."""
 from __future__ import annotations
 
-from math import sqrt
+from math import isfinite, sqrt
 from typing import NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
@@ -80,6 +80,9 @@ def _merge_moments(left: _Moments, right: _Moments) -> _Moments:
     if right.count == 0:
         return left
     count = left.count + right.count
+    if not (isfinite(left.mean) and isfinite(right.mean)):
+        # Addition preserves a single infinity and propagates NaN or opposite infinities.
+        return _Moments(count, left.mean + right.mean, float("nan"))
     delta = right.mean - left.mean
     mean = left.mean + delta * right.count / count
     m2 = left.m2 + right.m2 + delta * delta * left.count * right.count / count

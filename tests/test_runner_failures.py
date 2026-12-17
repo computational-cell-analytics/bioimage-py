@@ -161,7 +161,7 @@ def test_task_timeout_reported_and_resumable(zarr_factory, rng, tmp_path):
     assert err.tmp_folder is not None and os.path.isdir(err.tmp_folder)
     assert len(err.task_failures) == 1
     assert err.task_failures[0].exit_code is None
-    assert err.task_failures[0].signal == signal.SIGKILL
+    assert err.task_failures[0].signal == getattr(signal, "SIGKILL", None)
     assert err.task_failures[0].elapsed_seconds is not None
     with open(os.path.join(err.tmp_folder, "error", "0.txt")) as f:
         assert "TimeoutError" in f.read().strip().splitlines()[-1]

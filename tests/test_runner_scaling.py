@@ -193,7 +193,7 @@ def test_explicit_ids_use_json_then_memory_mapped_npy(tmp_path, monkeypatch):
     loaded = load_work_spec(str(large_root), large)
     assert large == {
         "kind": "explicit_ids", "storage": "npy", "length": 4,
-        "dtype": "int64", "path": "work/ids.npy",
+        "dtype": "int64", "path": os.path.join("work", "ids.npy"),
     }
     assert isinstance(loaded.values, np.memmap)
     assert list(loaded) == [8, 3, 8, 1]

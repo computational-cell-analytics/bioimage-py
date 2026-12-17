@@ -1,6 +1,7 @@
 """Parquet table datasets and runner result sinks."""
 import json
 import os
+import shutil
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -224,6 +225,18 @@ def test_compatible_fresh_call_recovers_sidecar_without_computing(tmp_path):
     )
     assert recovered.to_pandas().equals(result.to_pandas())
     assert sidecar.exists()
+
+
+def test_missing_sidecar_does_not_validate_a_substituted_part(tmp_path):
+    path = tmp_path / "result"
+    runner = get_runner("local")
+    result = runner.map_batches(_write_values, 4, batch_size=2, result_sink=_dataset(path))
+    first, second = result.iter_parts()
+    shutil.copyfile(second.path, first.path)
+    (path / "completions" / "part-000000000000.json").unlink()
+
+    repaired = runner.map_batches(_write_values, 4, batch_size=2, result_sink=_dataset(path))
+    assert repaired.to_pandas()["value"].tolist() == [0, 1, 2, 3]
 
 
 def test_failure_after_rename_is_recovered_before_local_finalization(tmp_path, monkeypatch):

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
-import json
 import math
 import os
 from typing import Any, Dict, Mapping
@@ -12,6 +11,7 @@ import cloudpickle
 import numpy as np
 
 from ..sources import Source, SourceSpec
+from ..tables import _fingerprint
 
 
 _SOURCE_CACHE: Dict[str, Source] = {}
@@ -49,9 +49,10 @@ def json_value(value: Any) -> Any:
 
 
 def source_identity(spec: SourceSpec, source: Source) -> Dict[str, Any]:
-    """Return stable source metadata for a table dataset definition."""
+    """Fingerprint the reopen specification because it can contain credentials."""
     return {
-        "spec": json_value(spec),
+        "kind": spec.kind,
+        "spec_sha256": _fingerprint(json_value(spec)),
         "shape": [int(size) for size in source.shape],
         "dtype": np.dtype(source.dtype).str,
     }
@@ -61,7 +62,7 @@ def resolve_source(value: Any) -> Source:
     """Open and cache a source specification in one worker process."""
     if isinstance(value, Source):
         return value
-    key = json.dumps(json_value(value), sort_keys=True, separators=(",", ":"))
+    key = _fingerprint(json_value(value))
     source = _SOURCE_CACHE.get(key)
     if source is None:
         from ..sources.dispatch import from_spec

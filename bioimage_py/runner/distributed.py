@@ -793,7 +793,8 @@ class SubprocessRunner(_DistributedRunner):
                         timeout=self.config.task_timeout,
                     )
                 except subprocess.TimeoutExpired:
-                    terminating_signal = int(signal.SIGKILL)
+                    if hasattr(signal, "SIGKILL"):
+                        terminating_signal = int(signal.SIGKILL)
                     summary = (f"TimeoutError: worker for task {task_id} exceeded "
                                f"{self.config.task_timeout}s and was killed.")
                     _write_error(task_id, summary)

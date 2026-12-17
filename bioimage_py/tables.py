@@ -507,7 +507,7 @@ class TableDataset:
             )
         return record
 
-    def _manifest_record(self) -> Dict[str, Any]:
+    def _manifest_record(self, *, check_sidecars: bool = True) -> Dict[str, Any]:
         record = _read_json(os.path.join(self._path, _MANIFEST_FILE))
         dataset = self._dataset_record()
         if record.get("format_version") != DATASET_FORMAT_VERSION:
@@ -528,8 +528,7 @@ class TableDataset:
         for batch, part in zip(plan, parts):
             if not isinstance(part, dict) or int(part.get("batch_id", -1)) != batch.batch_id:
                 raise ValueError(f"Table manifest for {self._path!r} is not in batch order.")
-            sidecar = _read_json(self._completion_path(batch.batch_id))
-            if part != sidecar:
+            if check_sidecars and part != _read_json(self._completion_path(batch.batch_id)):
                 raise ValueError(
                     f"Table manifest metadata for batch {batch.batch_id} is invalid."
                 )
@@ -730,7 +729,15 @@ class TableDataset:
         elif not sidecar_exists and not pending_exists:
             if not recover:
                 return None
-            _atomic_write_json(sidecar_path, expected)
+            # Only a previously committed manifest can authenticate a part without a sidecar.
+            try:
+                manifest = self._manifest_record(check_sidecars=False)
+            except (ValueError, KeyError, TypeError):
+                return None
+            recorded = manifest["parts"][batch.batch_id]
+            if recorded != expected:
+                return None
+            _atomic_write_json(sidecar_path, recorded)
         else:
             return None
         return TablePartMetadata(

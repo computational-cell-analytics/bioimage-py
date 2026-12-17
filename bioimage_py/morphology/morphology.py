@@ -287,28 +287,17 @@ def _partial_arrow(table: Tuple[np.ndarray, ...], axes: Sequence[str]) -> pa.Tab
     return pa.table(columns, schema=_partial_schema(axes))
 
 
-_BLOCK_ID_CACHE: Dict[str, np.ndarray] = {}
-
-
-def _block_id_at(descriptor: Mapping[str, Any], position: int) -> int:
-    if descriptor["kind"] == "range":
-        return int(position)
-    path = str(descriptor["path"])
-    values = _BLOCK_ID_CACHE.get(path)
-    if values is None:
-        values = np.load(path, mmap_mode="r", allow_pickle=False)
-        _BLOCK_ID_CACHE[path] = values
-    return int(values[int(position)])
-
-
-def _partial_batch(batch: Any, writer: Any, *, context: Mapping[str, Any]) -> None:
+def _partial_batch(batch: Any, writer: Any, *, context: Dict[str, Any]) -> None:
     source = resolve_source(context["source"])
     mask = (resolve_source(context["mask"])
             if context.get("mask") is not None else None)
     blocking = get_blocking(context["shape"], context["block_shape"])
+    # Each distributed worker reuses its own context across batches.
+    if isinstance(context["block_ids"], str):
+        context["block_ids"] = np.load(context["block_ids"], mmap_mode="r", allow_pickle=False)
     tables = []
     for position in range(int(batch.start), int(batch.stop)):
-        block_id = _block_id_at(context["block_ids"], position)
+        block_id = int(context["block_ids"][position])
         block = blocking.get_block(block_id)
         roi = to_roi(block)
         segmentation = np.asarray(source[roi])
@@ -360,11 +349,10 @@ def _prepare_block_ids(
     work_dir: str,
     block_ids: Optional[Sequence[int]],
     n_blocks: int,
-) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """Persist explicit block IDs and return worker and identity descriptors."""
+) -> Dict[str, Any]:
+    """Persist explicit block IDs and return their dataset identity."""
     if block_ids is None:
-        descriptor = {"kind": "range", "length": int(n_blocks)}
-        return descriptor, descriptor.copy()
+        return {"kind": "range", "length": int(n_blocks)}
 
     length = len(block_ids)
     os.makedirs(work_dir, exist_ok=True)
@@ -393,7 +381,7 @@ def _prepare_block_ids(
         if os.path.exists(state_path):
             with open(state_path) as file:
                 existing = json.load(file)
-            if existing != identity:
+            if existing != identity or not os.path.isfile(final_path) or _sha256_file(final_path) != checksum:
                 raise ValueError(
                     f"Existing morphology work directory {work_dir!r} uses different block_ids."
                 )
@@ -408,7 +396,7 @@ def _prepare_block_ids(
             os.unlink(temporary_path)
         except FileNotFoundError:
             pass
-    return {**identity, "path": final_path}, identity
+    return identity
 
 
 def _index_record(index_dir: str) -> Optional[Dict[str, Any]]:
@@ -464,6 +452,7 @@ def _build_partition_index(
     parent = os.path.dirname(index_dir)
     os.makedirs(parent, exist_ok=True)
     temporary = tempfile.mkdtemp(prefix=".partition-index.", dir=parent)
+    mapped_runs = {}
     try:
         run_dir = os.path.join(temporary, "runs")
         os.makedirs(run_dir)
@@ -522,10 +511,9 @@ def _build_partition_index(
                 parts_output.write(np.uint64(part_id).tobytes())
                 n_part_references += 1
                 position += 1
-                values = mapped_runs[part_id]
-                if position < len(values):
+                if position < len(mapped_runs[part_id]):
                     heapq.heappush(
-                        heap, (int(values[position]), part_id, position),
+                        heap, (int(mapped_runs[part_id][position]), part_id, position),
                     )
             offsets_output.write(np.uint64(n_part_references).tobytes())
         mapped_runs.clear()
@@ -551,6 +539,7 @@ def _build_partition_index(
         os.replace(temporary, index_dir)
     finally:
         if os.path.isdir(temporary):
+            mapped_runs.clear()
             shutil.rmtree(temporary)
     return record
 
@@ -649,14 +638,41 @@ def _reduce_partition(batch: Any, writer: Any, *, context: Mapping[str, Any]) ->
     writer.write(pa.table(columns_out, schema=_output_schema(axes)))
 
 
-def _resume_sink_path(resume_from: Optional[str], job_type: str) -> Optional[str]:
-    if resume_from is None:
-        return None
-    manifest = load_manifest(resume_from, expected_backend=job_type.lower())
+def _resume_selection(
+    resume_from: str, job_type: str, output_path: str, partial_path: str, work_dir: str, n_blocks: int,
+) -> Tuple[str, Dict[str, Any]]:
+    """Recover the selection from the original stage before opening any output for writing."""
+    manifest = load_manifest(resume_from, expected_backend=job_type)
     sink = manifest.get("result_sink")
     if not isinstance(sink, dict):
         raise ValueError("The resumed morphology run has no table result sink.")
-    return os.path.abspath(str(sink.get("path", "")))
+    sink_path = os.path.abspath(str(sink.get("path", "")))
+    if sink_path not in (partial_path, output_path):
+        raise ValueError("resume_from belongs to a different morphology output.")
+    dataset = TableDataset._from_descriptor(sink)
+    record = dataset._dataset_record()
+    operation = _PARTIAL_OPERATION if sink_path == partial_path else _FINAL_OPERATION
+    if record["operation"]["name"] != operation:
+        raise ValueError("resume_from belongs to a different morphology operation.")
+    identity = record["input_identities"].get("block_ids")
+    if identity == {"kind": "range", "length": n_blocks}:
+        return sink_path, identity
+    if not isinstance(identity, dict) or identity.get("kind") != "explicit":
+        raise ValueError("The resumed morphology run has an invalid block selection.")
+    path = os.path.join(work_dir, "block_ids.npy")
+    try:
+        with open(os.path.join(work_dir, "block_ids.json")) as file:
+            stored = json.load(file)
+        if stored != identity or _sha256_file(path) != identity["sha256"]:
+            raise ValueError("Block selection checksum or metadata mismatch.")
+        values = np.load(path, mmap_mode="r", allow_pickle=False)
+        if values.shape != (identity["length"],) or values.dtype != np.int64:
+            raise ValueError("Unexpected block ID array shape or dtype.")
+        if values.size and (values.min() < 0 or values.max() >= n_blocks):
+            raise ValueError("Block ID outside the block grid.")
+    except (OSError, KeyError, ValueError) as error:
+        raise ValueError(f"Cannot resume morphology with missing or invalid block_ids in {work_dir!r}.") from error
+    return sink_path, identity
 
 
 def _file_backed_morphology(
@@ -712,11 +728,15 @@ def _file_backed_morphology(
     n_blocks = int(blocking.number_of_blocks)
     output_path = os.path.abspath(os.fspath(output_table))
     work_dir = output_path + ".morphology-work"
-    os.makedirs(work_dir, exist_ok=True)
-    block_descriptor, block_identity = _prepare_block_ids(
-        work_dir, block_ids, n_blocks,
-    )
-    n_selected = int(block_descriptor["length"])
+    partial_path = os.path.join(work_dir, "partials")
+    sink_path = None
+    if resume_from is None:
+        block_identity = _prepare_block_ids(work_dir, block_ids, n_blocks)
+    else:
+        sink_path, block_identity = _resume_selection(
+            resume_from, job_type, output_path, partial_path, work_dir, n_blocks,
+        )
+    n_selected = int(block_identity["length"])
     axes = tuple(_axis_names(src.ndim))
     input_identities: Dict[str, Any] = {
         "segmentation": source_identity(source_spec, src),
@@ -750,7 +770,6 @@ def _file_backed_morphology(
             shutil.rmtree(work_dir, ignore_errors=True)
             return final
 
-    partial_path = os.path.join(work_dir, "partials")
     partial = TableDataset.create(
         partial_path,
         schema=_partial_schema(axes),
@@ -761,10 +780,6 @@ def _file_backed_morphology(
         parameters=parameters,
     )
     runner = get_runner(job_type, job_config)
-    sink_path = _resume_sink_path(resume_from, job_type)
-    valid_sinks = {os.path.abspath(partial_path), os.path.abspath(output_path)}
-    if sink_path is not None and sink_path not in valid_sinks:
-        raise ValueError("resume_from belongs to a different morphology output.")
 
     reuse_partial = False
     if partial.complete:
@@ -776,25 +791,32 @@ def _file_backed_morphology(
             reuse_partial = True
 
     if not reuse_partial:
+        local = job_type == "local"
         context = {
-            "source": source_spec,
-            "mask": mask_spec,
+            "source": src if local else source_spec,
+            "mask": mask_source if local else mask_spec,
             "shape": tuple(int(value) for value in src.shape),
             "block_shape": tuple(int(value) for value in resolved_block_shape),
-            "block_ids": block_descriptor,
+            "block_ids": range(n_selected),
             "axes": axes,
             "ndim": src.ndim,
         }
-        partial = runner.map_batches(
-            functools.partial(_partial_batch, context=context),
-            n_items=n_selected,
-            batch_size=blocks_per_batch,
-            num_workers=num_workers,
-            name=_PARTIAL_OPERATION,
-            pre_cleanup=pre_cleanup,
-            resume_from=(resume_from if sink_path == os.path.abspath(partial_path) else None),
-            result_sink=partial,
-        )
+        if block_identity["kind"] == "explicit":
+            path = os.path.join(work_dir, "block_ids.npy")
+            context["block_ids"] = np.load(path, mmap_mode="r", allow_pickle=False) if local else path
+        try:
+            partial = runner.map_batches(
+                functools.partial(_partial_batch, context=context),
+                n_items=n_selected,
+                batch_size=blocks_per_batch,
+                num_workers=num_workers,
+                name=_PARTIAL_OPERATION,
+                pre_cleanup=pre_cleanup,
+                resume_from=(resume_from if sink_path == partial_path else None),
+                result_sink=partial,
+            )
+        finally:
+            del context["block_ids"]
     index_dir = os.path.join(work_dir, "partition-index")
     index = _build_partition_index(partial, index_dir, label_partition_size)
     range_ids = np.load(os.path.join(index_dir, "range_ids.npy"), mmap_mode="r")
@@ -806,6 +828,7 @@ def _file_backed_morphology(
             "label_start": start,
             "label_stop": min(start + label_partition_size, _MAX_UINT64 + 1),
         })
+    del range_ids
     final._bind_batches(plan, partition_metadata=partition_metadata)
 
     context = {
@@ -821,7 +844,7 @@ def _file_backed_morphology(
         num_workers=num_workers,
         name="morphology-reduce",
         pre_cleanup=pre_cleanup,
-        resume_from=(resume_from if sink_path == os.path.abspath(output_path) else None),
+        resume_from=(resume_from if sink_path == output_path else None),
         result_sink=final,
     )
     final.validate()
@@ -862,9 +885,8 @@ def morphology(
         block_ids: Restrict processing to these block ids (e.g. to re-run previously failed blocks);
             the table then reflects only those blocks.
         resume_from: Distributed only; the preserved temp folder of a failed run to resume and
-            merge (see ``runner.run``). The returned table then covers the full volume (the
-            already-completed blocks merged with the re-run ones). Mutually exclusive with
-            ``block_ids``.
+            merge (see ``runner.run``). The result covers the original block selection.
+            Omit ``block_ids`` when resuming.
         pre_cleanup: Optional ``pre_cleanup(tmp_folder)`` callback invoked on the orchestrating
             process with the job temp folder right before it is deleted (distributed backends only).
             Use it to read out the per-task timing files under ``tmp_folder/timings/`` before cleanup.
@@ -872,6 +894,8 @@ def morphology(
             have no temp folder.
         output_table: Optional partitioned Parquet dataset directory. This path selects the
             scalable two-stage implementation and requires reopenable inputs.
+            Reserve ``<output_table>.morphology-work`` for this operation. A successful call
+            deletes the entire directory, including any unrelated files.
         blocks_per_batch: Image blocks per durable partial-table batch.
         label_partition_size: Maximum label span reduced by one final-table batch.
         provenance: Optional canonical-JSON metadata included in the dataset identity.
@@ -881,6 +905,7 @@ def morphology(
         same ordered columns and row semantics. The bounding box is slice-ready: ``bb_min`` is
         inclusive and ``bb_max`` is the exclusive stop.
     """
+    job_type = job_type.lower()
     check_rerun_args(job_type, resume_from, block_ids)
     src = as_source(input)
     if not np.issubdtype(np.dtype(src.dtype), np.integer):

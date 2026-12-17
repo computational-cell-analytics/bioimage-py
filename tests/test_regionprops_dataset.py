@@ -276,7 +276,7 @@ def test_cost_aware_regionprops_matches_count_batches_and_reuses_plan(
     def must_not_plan(*args, **kwargs):
         raise AssertionError("a compatible rerun must reuse stored cost boundaries")
 
-    monkeypatch.setattr(module, "_plan_regionprops_batches", must_not_plan)
+    monkeypatch.setattr(module, "_plan_regionprops_cost_batches", must_not_plan)
     reused = bp.morphology.regionprops(
         source,
         base_path,
@@ -560,7 +560,7 @@ def test_cost_aware_regionprops_resume_reuses_original_boundaries(
 
     monkeypatch.setattr(
         module,
-        "_plan_regionprops_batches",
+        "_plan_regionprops_cost_batches",
         lambda *args, **kwargs: (_ for _ in ()).throw(
             AssertionError("resume must not recompute boundaries")
         ),

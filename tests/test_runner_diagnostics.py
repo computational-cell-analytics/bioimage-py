@@ -61,7 +61,7 @@ def test_subprocess_failure_has_structured_diagnostics(tmp_path):
         "kind": "range", "start": 0, "stop": 3, "step": 1, "length": 3,
     }
     assert manifest["attempts"][0]["status"] == "failed"
-    assert manifest["attempts"][0]["outcomes_path"] == "attempts/0001/tasks"
+    assert manifest["attempts"][0]["outcomes_path"] == os.path.join("attempts", "0001", "tasks")
 
 
 def test_subprocess_resume_appends_attempt_history(zarr_factory, rng, tmp_path):
@@ -139,7 +139,7 @@ def test_slurm_accounting_merges_array_and_batch_rows(tmp_path, monkeypatch):
     assert failed["elapsed_seconds"] == 12.0
     assert failed["peak_rss_bytes"] == 2048 * 1024
     assert failed["failed_node"] == "node02"
-    assert failed["traceback_path"] == "attempts/0001/errors/2.txt"
+    assert failed["traceback_path"] == os.path.join("attempts", "0001", "errors", "2.txt")
     assert failed["succeeded"] is False
 
     succeeded = read_task_outcome(tmp, attempt_number, 3)

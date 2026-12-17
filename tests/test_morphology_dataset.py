@@ -8,7 +8,7 @@ import pandas as pd
 import pytest
 
 import bioimage_py as bp
-from bioimage_py.runner import RunnerError
+from bioimage_py.runner import RunnerConfig, RunnerError
 from bioimage_py.tables import TableDataset
 
 
@@ -153,6 +153,31 @@ def test_file_backed_morphology_honors_mask_and_explicit_blocks(
         mask=mask_data,
         block_ids=[0, 1, 4, 5],
     )
+    pd.testing.assert_frame_equal(result.to_pandas(), expected)
+
+
+def test_reused_output_path_uses_current_block_ids(tmp_path, zarr_factory):
+    source = zarr_factory(np.array([[1, 2], [3, 4]], dtype="uint64"), chunks=(1, 1))
+    output = tmp_path / "base.parquet"
+    bp.morphology.morphology(source, output_table=output, block_ids=[0], label_partition_size=10)
+    output.rename(tmp_path / "first.parquet")
+    result = bp.morphology.morphology(source, output_table=output, block_ids=[3], label_partition_size=10)
+    assert result.to_pandas()["label"].tolist() == [4]
+
+
+def test_file_backed_morphology_resumes_explicit_blocks(tmp_path, zarr_factory):
+    segmentation = _segmentation()
+    source = zarr_factory(segmentation, chunks=(4, 4))
+    config = RunnerConfig(tmp_root=str(tmp_path), python_executable=str(tmp_path / "missing"))
+    options = dict(output_table=tmp_path / "subset.parquet", job_type="subprocess",
+                   job_config=config, blocks_per_batch=1, label_partition_size=10)
+    block_ids = [10, 0]
+    with pytest.raises(RunnerError) as error:
+        bp.morphology.morphology(source, block_ids=block_ids, **options)
+
+    config.python_executable = None
+    result = bp.morphology.morphology(source, resume_from=error.value.tmp_folder, **options)
+    expected = bp.morphology.morphology(segmentation, block_shape=(4, 4), block_ids=block_ids)
     pd.testing.assert_frame_equal(result.to_pandas(), expected)
 
 

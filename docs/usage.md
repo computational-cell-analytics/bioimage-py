@@ -63,6 +63,8 @@ timeout) raises a `RunnerError`. Each worker persists progress per block, so the
 distributed backends, the preserved `tmp_folder` — the completed work is not thrown away.
 
 ```python
+from itertools import islice
+
 import bioimage_py as bp
 from bioimage_py.runner import RunnerError
 
@@ -71,7 +73,7 @@ try:
                                   num_workers=64, job_type="slurm")
 except RunnerError as e:
     print(e.failed_block_count)
-    print(list(e.iter_failed_block_ids())[:10])
+    print(list(islice(e.iter_failed_block_ids(), 10)))
     print(e.tmp_folder)        # /shared/tmp/bioimage_py_xxxx  (preserved for resume/debug)
     for failure in e.task_failures:
         print(failure.task_id, failure.scheduler_state, failure.exit_code)
@@ -87,6 +89,9 @@ The preserved folder contains a versioned `manifest.json`. Its `attempts` list k
 resume, and Slurm submission failure. Attempt-specific directories keep logs, tracebacks, outcomes,
 timings, and Slurm accounting observations. Successful runs still remove the folder after the
 optional `pre_cleanup` callback runs.
+
+Resume and reattach require a version 2 run manifest. Finish jobs that use an older or
+unversioned manifest with the version of `bioimage_py` that started them.
 
 The manifest also stores a compact work plan and deterministic task assignments. Default item and
 block ranges do not create one manifest entry per item. Explicit ID sequences use JSON when small
@@ -122,10 +127,14 @@ file-backed morphology paths resume durable table batches instead. A `local` run
 folder, so re-run it (optionally with `block_ids=e.failed_block_ids`); `resume_from` is rejected for
 `job_type="local"`.
 
-Rerun and resume assume that inputs have not changed in place. Array identities describe the
-source, shape, and data type, but they do not hash array values. Raw Parquet identities use file
-metadata. After an in-place input change, use a new output path. For table-producing morphology
-calls, you can also change `provenance` to create a new dataset identity.
+Rerun and resume assume that inputs have not changed in place. Array identities store the source
+kind, shape, data type, and a fingerprint of the source specification. The fingerprint excludes
+array values. Raw Parquet identities use file metadata. After an in-place input change, use a new
+output path.
+
+Earlier development versions stored full source specifications in morphology and regionprops
+datasets. You can still read these tables. Check their `dataset.json` files for credentials before
+sharing them. To recompute a table with the new fingerprint format, use a new output path.
 
 ## Batch mapping
 
@@ -277,9 +286,10 @@ partition metadata. A compatible call reuses completed parts. Use `resume_from` 
 distributed runner folder to resume the failed stage.
 
 The function retains `<output_table>.morphology-work` after a failure. This directory contains the
-partial table and disk-backed label index. It removes the directory only after the final dataset
-passes validation. The returned `TableDataset` has the same columns and bounding-box conventions as
-the DataFrame path.
+partial table and disk-backed label index. If the original call selected `block_ids`, omit them
+when passing `resume_from`. The operation restores the original selection from the saved files.
+It removes the directory only after the final dataset passes validation. The returned
+`TableDataset` has the same columns and bounding-box conventions as the DataFrame path.
 
 ### File-backed `regionprops`
 
