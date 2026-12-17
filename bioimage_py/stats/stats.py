@@ -9,7 +9,7 @@ import numpy as np
 from ..progress import ProgressLike
 from ..runner import get_runner
 from ..runner.config import RunnerConfig
-from ..runner.reducer import DEFAULT_REDUCTION_BATCH_SIZE, _normalize_reduction_batch_size
+from ..runner.reducer import _normalize_reduction_batch_size
 from ..sources import Source, SourceLike, as_source
 from ..util import BlockDescriptor, check_direct, check_rerun_args, full_roi, to_roi
 
@@ -153,7 +153,7 @@ def max(
     mask: Optional[SourceLike] = None,
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
-    reduction_batch_size: int = DEFAULT_REDUCTION_BATCH_SIZE,
+    reduction_batch_size: Optional[int] = None,
     *,
     progress: ProgressLike = None,
 ) -> float:
@@ -171,7 +171,8 @@ def max(
         block_ids: Restrict processing to these block ids (e.g. to re-run previously failed blocks).
         resume_from: Distributed only; the preserved temp folder of a failed run to resume and
             merge (see ``runner.run``). Mutually exclusive with ``block_ids``.
-        reduction_batch_size: Block results per durable reducer batch.
+        reduction_batch_size: Block results per durable reducer batch. The default splits the work
+            into about 256 batches of at most 1,000 results.
         progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
             `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
@@ -213,7 +214,7 @@ def min_and_max(
     mask: Optional[SourceLike] = None,
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
-    reduction_batch_size: int = DEFAULT_REDUCTION_BATCH_SIZE,
+    reduction_batch_size: Optional[int] = None,
     *,
     progress: ProgressLike = None,
 ) -> Tuple[float, float]:
@@ -231,7 +232,8 @@ def min_and_max(
         block_ids: Restrict processing to these block ids (e.g. to re-run previously failed blocks).
         resume_from: Distributed only; the preserved temp folder of a failed run to resume and
             merge (see ``runner.run``). Mutually exclusive with ``block_ids``.
-        reduction_batch_size: Block results per durable reducer batch.
+        reduction_batch_size: Block results per durable reducer batch. The default splits the work
+            into about 256 batches of at most 1,000 results.
         progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
             `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
@@ -265,7 +267,7 @@ def min(
     mask: Optional[SourceLike] = None,
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
-    reduction_batch_size: int = DEFAULT_REDUCTION_BATCH_SIZE,
+    reduction_batch_size: Optional[int] = None,
     *,
     progress: ProgressLike = None,
 ) -> float:
@@ -283,7 +285,8 @@ def min(
         block_ids: Restrict processing to these block ids (e.g. to re-run previously failed blocks).
         resume_from: Distributed only; the preserved temp folder of a failed run to resume and
             merge (see ``runner.run``). Mutually exclusive with ``block_ids``.
-        reduction_batch_size: Block results per durable reducer batch.
+        reduction_batch_size: Block results per durable reducer batch. The default splits the work
+            into about 256 batches of at most 1,000 results.
         progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
             `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
@@ -316,7 +319,7 @@ def mean_and_std(
     mask: Optional[SourceLike] = None,
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
-    reduction_batch_size: int = DEFAULT_REDUCTION_BATCH_SIZE,
+    reduction_batch_size: Optional[int] = None,
     *,
     progress: ProgressLike = None,
 ) -> Tuple[float, float]:
@@ -337,7 +340,8 @@ def mean_and_std(
         block_ids: Restrict processing to these block ids (e.g. to re-run previously failed blocks).
         resume_from: Distributed only; the preserved temp folder of a failed run to resume and
             merge (see ``runner.run``). Mutually exclusive with ``block_ids``.
-        reduction_batch_size: Block results per durable reducer batch.
+        reduction_batch_size: Block results per durable reducer batch. The default splits the work
+            into about 256 batches of at most 1,000 results.
         progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
             `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
@@ -371,7 +375,7 @@ def mean(
     mask: Optional[SourceLike] = None,
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
-    reduction_batch_size: int = DEFAULT_REDUCTION_BATCH_SIZE,
+    reduction_batch_size: Optional[int] = None,
     *,
     progress: ProgressLike = None,
 ) -> float:
@@ -389,7 +393,8 @@ def mean(
         block_ids: Restrict processing to these block ids (e.g. to re-run previously failed blocks).
         resume_from: Distributed only; the preserved temp folder of a failed run to resume and
             merge (see ``runner.run``). Mutually exclusive with ``block_ids``.
-        reduction_batch_size: Block results per durable reducer batch.
+        reduction_batch_size: Block results per durable reducer batch. The default splits the work
+            into about 256 batches of at most 1,000 results.
         progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
             `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
@@ -411,7 +416,7 @@ def std(
     mask: Optional[SourceLike] = None,
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
-    reduction_batch_size: int = DEFAULT_REDUCTION_BATCH_SIZE,
+    reduction_batch_size: Optional[int] = None,
     *,
     progress: ProgressLike = None,
 ) -> float:
@@ -429,7 +434,8 @@ def std(
         block_ids: Restrict processing to these block ids (e.g. to re-run previously failed blocks).
         resume_from: Distributed only; the preserved temp folder of a failed run to resume and
             merge (see ``runner.run``). Mutually exclusive with ``block_ids``.
-        reduction_batch_size: Block results per durable reducer batch.
+        reduction_batch_size: Block results per durable reducer batch. The default splits the work
+            into about 256 batches of at most 1,000 results.
         progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
             `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 

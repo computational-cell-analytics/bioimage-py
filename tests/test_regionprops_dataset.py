@@ -241,6 +241,50 @@ def test_cost_planner_enforces_row_cap_and_checked_boxes(tmp_path):
         )
 
 
+def _reference_cost_boundaries(chunks, target_cost, max_rows):
+    """Plan the same batches as ``_extend_cost_boundaries`` with one row per step."""
+    boundaries, completed_costs, batch_cost, row = [0], [], 0, 0
+    for cost in (int(value) for chunk in chunks for value in chunk):
+        batch_rows = row - boundaries[-1]
+        if batch_rows and cost > target_cost - batch_cost:
+            completed_costs.append(batch_cost)
+            boundaries.append(row)
+            batch_cost = 0
+        batch_cost += cost
+        row += 1
+        if cost > target_cost or row - boundaries[-1] == max_rows:
+            completed_costs.append(batch_cost)
+            boundaries.append(row)
+            batch_cost = 0
+    return boundaries, completed_costs, batch_cost
+
+
+def test_cost_boundaries_match_scalar_reference(rng):
+    from bioimage_py.morphology.regionprops import _extend_cost_boundaries
+
+    def plan(chunks, target_cost, max_rows):
+        boundaries, completed_costs, batch_cost, row_offset = [0], [], 0, 0
+        for chunk in chunks:
+            batch_cost = _extend_cost_boundaries(
+                boundaries, completed_costs, chunk, row_offset, target_cost, max_rows,
+                batch_cost,
+            )
+            row_offset += len(chunk)
+        return boundaries, completed_costs, batch_cost
+
+    for target_cost, max_rows in ((1, 3), (50, 7), (1_000, 2), (1_000, 10_000), (2**64 - 1, 5)):
+        costs = rng.integers(0, 120, size=300).astype("uint64")
+        costs[rng.random(300) < 0.05] = 5_000
+        chunks = np.split(costs, [40, 41, 170])
+        assert plan(chunks, target_cost, max_rows) == _reference_cost_boundaries(
+            chunks, target_cost, max_rows,
+        )
+
+    # The sum of the two oversized costs exceeds uint64.
+    costs = np.array([1, 2**63, 2**63, 1, 1, 1], dtype="uint64")
+    assert plan([costs], 10, 100) == ([0, 1, 2, 3], [1, 2**63, 2**63], 3)
+
+
 def test_cost_aware_regionprops_matches_count_batches_and_reuses_plan(
     tmp_path, zarr_factory, monkeypatch,
 ):

@@ -235,15 +235,8 @@ class TablePartWriter:
             return
         parts_folder = self._dataset._parts_folder
         os.makedirs(parts_folder, exist_ok=True)
-        temporary_prefix = f".{_part_stem(self._batch.batch_id)}."
-        for name in os.listdir(parts_folder):
-            if name.startswith(temporary_prefix) and name.endswith(".tmp"):
-                try:
-                    os.unlink(os.path.join(parts_folder, name))
-                except FileNotFoundError:
-                    pass
         fd, self._tmp_path = tempfile.mkstemp(
-            prefix=temporary_prefix, suffix=".tmp",
+            prefix=f".{_part_stem(self._batch.batch_id)}.", suffix=".tmp",
             dir=parts_folder,
         )
         os.close(fd)
@@ -372,6 +365,11 @@ class TableDataset:
     def __init__(self, path: Union[str, os.PathLike[str]], *, expected_identity: Optional[str] = None):
         self._path = os.path.abspath(os.fspath(path))
         self._expected_identity = expected_identity
+        # A bound definition (identity is set) is immutable. The handle validates it once
+        # and then reuses the record, the schema, and the batch plan.
+        self._record: Optional[Dict[str, Any]] = None
+        self._schema: Any = None
+        self._plan: Optional[BatchPlan] = None
 
     @classmethod
     def create(
@@ -461,7 +459,12 @@ class TableDataset:
 
     @property
     def schema(self):
-        return _schema_from_record(self._dataset_record()["schema"])
+        if self._schema is not None:
+            return self._schema
+        schema = _schema_from_record(self._dataset_record()["schema"])
+        if self._record is not None:
+            self._schema = schema
+        return schema
 
     @property
     def schema_version(self) -> int:
@@ -500,6 +503,9 @@ class TableDataset:
         return os.path.join(self._path, _PARTS_FOLDER)
 
     def _dataset_record(self) -> Dict[str, Any]:
+        """Return the validated dataset definition. Do not modify a bound record."""
+        if self._record is not None:
+            return self._record
         path = os.path.join(self._path, _DATASET_FILE)
         record = _read_json(path)
         _validate_dataset_record(record, path)
@@ -508,6 +514,8 @@ class TableDataset:
             raise ValueError(
                 f"Table dataset {self._path!r} no longer matches the runner sink identity."
             )
+        if identity is not None:
+            self._record = record
         return record
 
     def _manifest_record(self, *, check_sidecars: bool = True) -> Dict[str, Any]:
@@ -608,6 +616,8 @@ class TableDataset:
                 "identity": str(record["identity"])}
 
     def _batch_plan(self) -> BatchPlan:
+        if self._plan is not None:
+            return self._plan
         record = self._dataset_record()
         work = record.get("work_plan")
         if not isinstance(work, dict):
@@ -623,6 +633,8 @@ class TableDataset:
             raise ValueError("The table dataset has no supported batch work plan.")
         if int(work.get("length", -1)) != len(plan):
             raise ValueError("The table dataset work plan has an invalid length.")
+        if self._record is not None:
+            self._plan = plan
         return plan
 
     def _part_path(self, batch_id: int) -> str:
@@ -764,8 +776,23 @@ class TableDataset:
             writer._discard()
             raise
 
+    def _remove_stale_temporaries(self) -> None:
+        """Remove the part files of interrupted writers. No writer must be active."""
+        try:
+            entries = os.scandir(self._parts_folder)
+        except FileNotFoundError:
+            return
+        with entries:
+            for entry in entries:
+                if entry.name.startswith(".part-") and entry.name.endswith(".tmp"):
+                    try:
+                        os.unlink(entry.path)
+                    except FileNotFoundError:
+                        pass
+
     def _finalize(self, batches: Sequence[Batch]) -> "TableDataset":
         os.makedirs(self._path, exist_ok=True)
+        self._remove_stale_temporaries()
         fd, tmp_path = tempfile.mkstemp(prefix=f".{_MANIFEST_FILE}.", suffix=".tmp",
                                         dir=self._path)
         row_count = 0

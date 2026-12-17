@@ -323,9 +323,17 @@ def _extend_cost_boundaries(
     batch_cost: int,
 ) -> int:
     """Greedily extend contiguous cost batches and return the open batch cost."""
+    n_rows = len(costs)
+    # One prefix sum serves all batches in a window. A cost above the target is clipped to
+    # ``target_cost + 1``: this value is above each capacity, so the row never joins a batch.
+    # The row limit keeps ``(window_rows + 1) * (target_cost + 1)`` in uint64.
+    clip = target_cost + 1
+    window_rows = max(1, _MAX_UINT64 // clip - 1)
+    window_start = 0
+    window_stop = 0
+    cumulative = np.empty(0, dtype="uint64")
     position = 0
-    safe_take = max(1, _MAX_UINT64 // target_cost)
-    while position < len(costs):
+    while position < n_rows:
         global_position = row_offset + position
         batch_rows = global_position - boundaries[-1]
         if batch_rows == max_rows:
@@ -352,12 +360,22 @@ def _extend_cost_boundaries(
             batch_cost = 0
             continue
 
-        take = min(max_rows - batch_rows, len(costs) - position, safe_take)
-        cumulative = np.cumsum(costs[position:position + take], dtype="uint64")
-        accepted = int(np.searchsorted(cumulative, capacity, side="right"))
+        if position >= window_stop:
+            window_start = position
+            window_stop = min(n_rows, position + window_rows)
+            window = costs[window_start:window_stop]
+            if clip <= _MAX_UINT64:
+                window = np.minimum(window, np.uint64(clip))
+            cumulative = np.cumsum(window, dtype="uint64")
+        local = position - window_start
+        base = int(cumulative[local - 1]) if local else 0
+        take = min(max_rows - batch_rows, window_stop - position)
+        accepted = int(np.searchsorted(
+            cumulative[local:local + take], np.uint64(base + capacity), side="right",
+        ))
         if accepted == 0:
             raise RuntimeError("The cost batch planner did not make progress.")
-        batch_cost += int(cumulative[accepted - 1])
+        batch_cost += int(cumulative[local + accepted - 1]) - base
         position += accepted
         global_position += accepted
         if accepted < take or global_position - boundaries[-1] == max_rows:
