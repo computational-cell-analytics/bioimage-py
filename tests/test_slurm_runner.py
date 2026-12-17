@@ -87,7 +87,7 @@ class _Detached(Exception):
 class _DetachAfterSubmit(SlurmRunner):
     """Test double: submits + writes the manifest, then aborts before polling."""
 
-    def _poll(self, job_id, n_tasks, tmp, name, task_ids=None):  # type: ignore[override]
+    def _poll(self, job_id, n_tasks, tmp, name, task_ids=None, progress=None):  # type: ignore[override]
         raise _Detached(tmp)
 
 
