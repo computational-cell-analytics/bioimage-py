@@ -155,6 +155,14 @@ def test_reducer_validation():
         runner.map(_identity, 3, reducer=_SumReducer(), reduction_batch_size=0)
 
 
+def test_default_reduction_batch_size_scales_with_item_count():
+    from bioimage_py.runner.reducer import _resolve_reduction_batch_size
+
+    assert [_resolve_reduction_batch_size(None, n_items)
+            for n_items in (0, 64, 257, 10_000, 1_000_000)] == [1, 1, 2, 40, 1_000]
+    assert _resolve_reduction_batch_size(7, 64) == 7
+
+
 def test_block_reducer_rejects_outputs(zarr_factory):
     source = zarr_factory(np.ones((4, 4), dtype="uint8"), chunks=(2, 2))
     output = zarr_factory(shape=(4, 4), chunks=(2, 2), dtype="uint8", fill=0)

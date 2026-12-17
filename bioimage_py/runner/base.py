@@ -22,7 +22,7 @@ from ._work import (Batch, BatchPlan, BoundaryBatchPlan, ExplicitIdsSpec, RangeS
                     make_shard_routing)
 from .config import RunnerConfig
 from ._reduction import reduce_batch
-from .reducer import Reducer, _normalize_reduction_batch_size
+from .reducer import Reducer, _resolve_reduction_batch_size
 
 if TYPE_CHECKING:
     from ..tables import TableDataset
@@ -196,8 +196,8 @@ class Runner(ABC):
                 new one. Mutually exclusive with ``block_ids``.
             reducer: Optional associative reducer for bounded result collection. This mode
                 requires ``has_return_val=True`` and does not support output arrays.
-            reduction_batch_size: Logical results per durable reducer batch. The default is
-                1,000 when ``reducer`` is set.
+            reduction_batch_size: Logical results per durable reducer batch. The default
+                splits the work into about 256 batches of at most 1,000 results.
             progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows
                 nothing, and a `bioimage_py.progress.Progress` object receives the reports in
                 place of a bar.
@@ -221,7 +221,6 @@ class Runner(ABC):
                 raise ValueError("reducer requires has_return_val=True.")
             if outputs:
                 raise ValueError("reducer mode does not support output arrays.")
-            reduction_batch_size = _normalize_reduction_batch_size(reduction_batch_size)
         elif reduction_batch_size is not None:
             raise ValueError("reduction_batch_size requires reducer.")
 
@@ -257,7 +256,9 @@ class Runner(ABC):
         else:
             work = ExplicitIdsSpec(block_ids)
         if reducer is not None:
-            work = ReductionBatchPlan(work, reduction_batch_size)
+            work = ReductionBatchPlan(
+                work, _resolve_reduction_batch_size(reduction_batch_size, len(work)),
+            )
 
         results = self._execute(
             function=function, inputs=inputs, outputs=outputs, mask=mask_source,
@@ -307,8 +308,8 @@ class Runner(ABC):
                 already done. Mutually exclusive with ``item_ids``.
             reducer: Optional associative reducer for bounded result collection. This mode
                 requires ``has_return_val=True``.
-            reduction_batch_size: Logical results per durable reducer batch. The default is
-                1,000 when ``reducer`` is set.
+            reduction_batch_size: Logical results per durable reducer batch. The default
+                splits the work into about 256 batches of at most 1,000 results.
             progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows
                 nothing, and a `bioimage_py.progress.Progress` object receives the reports in
                 place of a bar.
@@ -338,8 +339,9 @@ class Runner(ABC):
         if reducer is not None:
             if not has_return_val:
                 raise ValueError("reducer requires has_return_val=True.")
-            reduction_batch_size = _normalize_reduction_batch_size(reduction_batch_size)
-            work = ReductionBatchPlan(work, reduction_batch_size)
+            work = ReductionBatchPlan(
+                work, _resolve_reduction_batch_size(reduction_batch_size, len(work)),
+            )
         elif reduction_batch_size is not None:
             raise ValueError("reduction_batch_size requires reducer.")
 

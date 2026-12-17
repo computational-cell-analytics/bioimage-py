@@ -9,7 +9,10 @@ ValueT = TypeVar("ValueT")
 AccumulatorT = TypeVar("AccumulatorT")
 ResultT = TypeVar("ResultT")
 
-DEFAULT_REDUCTION_BATCH_SIZE = 1_000
+MAX_DEFAULT_REDUCTION_BATCH_SIZE = 1_000
+# The default batch count does not depend on the worker count. The merge order, and thus a
+# floating-point result, is then the same for each worker count.
+DEFAULT_REDUCTION_BATCH_COUNT = 256
 
 
 class Reducer(Protocol, Generic[ValueT, AccumulatorT, ResultT]):
@@ -39,13 +42,22 @@ class Reducer(Protocol, Generic[ValueT, AccumulatorT, ResultT]):
         ...
 
 
-def _normalize_reduction_batch_size(value: Optional[int]) -> int:
-    """Validate a reduction batch size and apply the default."""
+def _normalize_reduction_batch_size(value: Optional[int]) -> Optional[int]:
+    """Validate an optional reduction batch size."""
     if value is None:
-        return DEFAULT_REDUCTION_BATCH_SIZE
+        return None
     if isinstance(value, bool) or not isinstance(value, numbers.Integral):
         raise TypeError("reduction_batch_size must be an integer.")
     value = int(value)
     if value <= 0:
         raise ValueError("reduction_batch_size must be positive.")
     return value
+
+
+def _resolve_reduction_batch_size(value: Optional[int], n_items: int) -> int:
+    """Validate a reduction batch size and derive the default from the item count."""
+    value = _normalize_reduction_batch_size(value)
+    if value is not None:
+        return value
+    batch_size = -(-int(n_items) // DEFAULT_REDUCTION_BATCH_COUNT)
+    return min(MAX_DEFAULT_REDUCTION_BATCH_SIZE, max(1, batch_size))

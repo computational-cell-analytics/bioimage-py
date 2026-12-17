@@ -453,44 +453,45 @@ def _build_partition_index(
     parent = os.path.dirname(index_dir)
     os.makedirs(parent, exist_ok=True)
     temporary = tempfile.mkdtemp(prefix=".partition-index.", dir=parent)
-    mapped_runs = {}
+    run_values = None
     try:
-        run_dir = os.path.join(temporary, "runs")
-        os.makedirs(run_dir)
+        # One file holds all sorted runs. The merge then needs one file descriptor
+        # for any number of partial parts.
+        run_path = os.path.join(temporary, "runs.bin")
         runs = []
-        for part in partial.iter_parts():
-            run_path = os.path.join(run_dir, f"part-{int(part.batch_id):012d}.bin")
-            count = 0
-            last_range = None
-            with open(run_path, "wb") as output, pq.ParquetFile(part.path) as parquet:
-                for batch in parquet.iter_batches(
-                    batch_size=1_000_000, columns=["label"],
-                ):
-                    labels = batch.column(0).to_numpy(
-                        zero_copy_only=False,
-                    ).astype("uint64", copy=False)
-                    if not labels.size:
-                        continue
-                    range_ids = np.unique(
-                        labels // np.uint64(label_partition_size),
-                    )
-                    if last_range is not None and int(range_ids[0]) == last_range:
-                        range_ids = range_ids[1:]
-                    if range_ids.size:
-                        output.write(range_ids.astype("uint64", copy=False).tobytes())
-                        count += int(range_ids.size)
-                        last_range = int(range_ids[-1])
-            if count:
-                runs.append((int(part.batch_id), run_path, count))
+        n_run_values = 0
+        with open(run_path, "wb") as output:
+            for part in partial.iter_parts():
+                start = n_run_values
+                last_range = None
+                with pq.ParquetFile(part.path) as parquet:
+                    for batch in parquet.iter_batches(
+                        batch_size=1_000_000, columns=["label"],
+                    ):
+                        labels = batch.column(0).to_numpy(
+                            zero_copy_only=False,
+                        ).astype("uint64", copy=False)
+                        if not labels.size:
+                            continue
+                        range_ids = np.unique(
+                            labels // np.uint64(label_partition_size),
+                        )
+                        if last_range is not None and int(range_ids[0]) == last_range:
+                            range_ids = range_ids[1:]
+                        if range_ids.size:
+                            output.write(range_ids.astype("uint64", copy=False).tobytes())
+                            n_run_values += int(range_ids.size)
+                            last_range = int(range_ids[-1])
+                if n_run_values > start:
+                    runs.append((int(part.batch_id), start, n_run_values))
 
-        mapped_runs = {
-            part_id: np.memmap(path, mode="r", dtype="uint64", shape=(count,))
-            for part_id, path, count in runs
-        }
-        heap = [
-            (int(values[0]), part_id, 0)
-            for part_id, values in mapped_runs.items()
-        ]
+        heap = []
+        if n_run_values:
+            run_values = np.memmap(run_path, mode="r", dtype="uint64", shape=(n_run_values,))
+            heap = [
+                (int(run_values[start]), part_id, start, stop)
+                for part_id, start, stop in runs
+            ]
         heapq.heapify(heap)
         raw_ranges = os.path.join(temporary, "range_ids.bin")
         raw_offsets = os.path.join(temporary, "offsets.bin")
@@ -502,7 +503,7 @@ def _build_partition_index(
               open(raw_offsets, "wb") as offsets_output,
               open(raw_parts, "wb") as parts_output):
             while heap:
-                range_id, part_id, position = heapq.heappop(heap)
+                range_id, part_id, position, stop = heapq.heappop(heap)
                 if range_id != current_range:
                     ranges_output.write(np.uint64(range_id).tobytes())
                     offsets_output.write(np.uint64(n_part_references).tobytes())
@@ -511,13 +512,14 @@ def _build_partition_index(
                 parts_output.write(np.uint64(part_id).tobytes())
                 n_part_references += 1
                 position += 1
-                if position < len(mapped_runs[part_id]):
+                if position < stop:
                     heapq.heappush(
-                        heap, (int(mapped_runs[part_id][position]), part_id, position),
+                        heap, (int(run_values[position]), part_id, position, stop),
                     )
             offsets_output.write(np.uint64(n_part_references).tobytes())
-        mapped_runs.clear()
-        shutil.rmtree(run_dir)
+        # Release the mapping before the file is removed (required on Windows).
+        run_values = None
+        os.unlink(run_path)
 
         for raw_name, output_name, count in (
             (raw_ranges, "range_ids.npy", n_ranges),
@@ -538,8 +540,8 @@ def _build_partition_index(
             shutil.rmtree(index_dir)
         os.replace(temporary, index_dir)
     finally:
+        run_values = None
         if os.path.isdir(temporary):
-            mapped_runs.clear()
             shutil.rmtree(temporary)
     return record
 
