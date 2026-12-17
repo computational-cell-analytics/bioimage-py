@@ -461,8 +461,7 @@ def _build_partition_index(
             run_path = os.path.join(run_dir, f"part-{int(part.batch_id):012d}.bin")
             count = 0
             last_range = None
-            with open(run_path, "wb") as output:
-                parquet = pq.ParquetFile(part.path)
+            with open(run_path, "wb") as output, pq.ParquetFile(part.path) as parquet:
                 for batch in parquet.iter_batches(
                     batch_size=1_000_000, columns=["label"],
                 ):

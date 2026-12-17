@@ -292,13 +292,15 @@ class TablePartWriter:
                 os.fsync(file.fileno())
             file_size = os.path.getsize(tmp_path)
             checksum = _file_checksum(tmp_path)
-            parquet = pq.ParquetFile(tmp_path)
-            actual_schema = parquet.schema_arrow
+            # Close the reader before os.replace: Windows cannot rename an open file.
+            with pq.ParquetFile(tmp_path) as parquet:
+                actual_schema = parquet.schema_arrow
+                num_rows = int(parquet.metadata.num_rows)
             if not actual_schema.equals(expected_schema, check_metadata=True):
                 raise ValueError(
                     f"The Parquet schema for batch {self._batch.batch_id} changed during write."
                 )
-            if int(parquet.metadata.num_rows) != self._row_count:
+            if num_rows != self._row_count:
                 raise ValueError(
                     f"The Parquet row count for batch {self._batch.batch_id} changed during write."
                 )
@@ -682,9 +684,9 @@ class TableDataset:
             return None
 
         try:
-            parquet = pq.ParquetFile(part_path)
-            row_count = int(parquet.metadata.num_rows)
-            actual_schema = parquet.schema_arrow
+            with pq.ParquetFile(part_path) as parquet:
+                row_count = int(parquet.metadata.num_rows)
+                actual_schema = parquet.schema_arrow
             checksum = _file_checksum(part_path)
         except (OSError, ValueError, TypeError):
             return None
@@ -876,15 +878,16 @@ def _schema_fingerprint(schema: Any) -> str:
 
 def _parquet_layout(path: str) -> Tuple[Any, Tuple[int, ...]]:
     try:
-        parquet = pq.ParquetFile(path)
-        metadata = parquet.metadata
+        with pq.ParquetFile(path) as parquet:
+            metadata = parquet.metadata
+            schema = parquet.schema_arrow
         counts = tuple(int(metadata.row_group(index).num_rows)
                        for index in range(metadata.num_row_groups))
     except (OSError, ValueError, TypeError) as error:
         raise ValueError(f"Could not read Parquet metadata from {path!r}: {error}") from error
     if sum(counts) != int(metadata.num_rows):
         raise ValueError(f"Parquet row-group metadata is inconsistent in {path!r}.")
-    return parquet.schema_arrow, counts
+    return schema, counts
 
 
 def _selected_schema(schema: Any, columns: Optional[Sequence[str]]) -> Any:
@@ -1213,31 +1216,31 @@ class _ParquetRowReader:
                 break
             local_start = max(start, part_start) - part_start
             local_stop = min(stop, part_stop) - part_start
-            parquet = pq.ParquetFile(part.path)
-            row_group_start = 0
-            for row_group, row_group_count in enumerate(part.row_group_counts):
-                row_group_stop = row_group_start + row_group_count
-                selected_start = max(local_start, row_group_start)
-                selected_stop = min(local_stop, row_group_stop)
-                if selected_start < selected_stop:
-                    batch_start = row_group_start
-                    for batch in parquet.iter_batches(
-                        batch_size=batch_size, row_groups=[row_group], columns=list(columns),
-                    ):
-                        batch_stop = batch_start + batch.num_rows
-                        take_start = max(selected_start, batch_start)
-                        take_stop = min(selected_stop, batch_stop)
-                        if take_start < take_stop:
-                            piece = batch.slice(
-                                take_start - batch_start, take_stop - take_start,
-                            )
-                            output = pa.RecordBatch.from_arrays(
-                                list(piece.columns), schema=selected_schema,
-                            )
-                            returned_rows += output.num_rows
-                            yield output
-                        batch_start = batch_stop
-                row_group_start = row_group_stop
+            with pq.ParquetFile(part.path) as parquet:
+                row_group_start = 0
+                for row_group, row_group_count in enumerate(part.row_group_counts):
+                    row_group_stop = row_group_start + row_group_count
+                    selected_start = max(local_start, row_group_start)
+                    selected_stop = min(local_stop, row_group_stop)
+                    if selected_start < selected_stop:
+                        batch_start = row_group_start
+                        for batch in parquet.iter_batches(
+                            batch_size=batch_size, row_groups=[row_group], columns=list(columns),
+                        ):
+                            batch_stop = batch_start + batch.num_rows
+                            take_start = max(selected_start, batch_start)
+                            take_stop = min(selected_stop, batch_stop)
+                            if take_start < take_stop:
+                                piece = batch.slice(
+                                    take_start - batch_start, take_stop - take_start,
+                                )
+                                output = pa.RecordBatch.from_arrays(
+                                    list(piece.columns), schema=selected_schema,
+                                )
+                                returned_rows += output.num_rows
+                                yield output
+                            batch_start = batch_stop
+                    row_group_start = row_group_stop
             part_index += 1
 
         if returned_rows != stop - start:
