@@ -2,7 +2,7 @@
 
 The multicut problem partitions the nodes of an (edge-weighted) graph by deciding, for every edge,
 whether it is "cut" (its endpoints land in different partitions) or kept, minimizing the total cost of
-cut edges. Positive edge costs attract their endpoints (likely same partition elelemt), negative costs repel them.
+cut edges. Positive edge costs attract their endpoints (likely same partition element), negative costs repel them.
 """
 from __future__ import annotations
 
@@ -50,14 +50,14 @@ def transform_probabilities_to_costs(
     edge_populations: Optional[List[np.ndarray]] = None,
     weighting_exponent: float = 1.0,
 ) -> np.ndarray:
-    """Transform merge probabilities to multicut costs via the negative log-likelihood.
+    """Transform boundary probabilities to multicut costs via the negative log-likelihood.
 
-    Probabilities near ``1`` map to large positive costs (attractive, likely same segment) and
-    probabilities near ``0`` to large negative costs (repulsive). The boundary bias ``beta``
-    shifts the decision threshold.
+    Probabilities near ``0`` map to large positive costs (attractive, likely same segment) and
+    probabilities near ``1`` to large negative costs (repulsive, likely a boundary). The boundary
+    bias ``beta`` shifts the decision threshold.
 
     Args:
-        probs: The input edge probabilities, in ``[0, 1]``.
+        probs: The input edge boundary probabilities, in ``[0, 1]``.
         beta: The boundary bias term; ``> 0.5`` biases towards over-segmentation (more cuts),
             ``< 0.5`` towards under-segmentation. Must be in the exclusive range ``(0, 1)``.
         edge_sizes: The sizes of the edges, used for weighting if given.
