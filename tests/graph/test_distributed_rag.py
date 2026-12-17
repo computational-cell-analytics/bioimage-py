@@ -225,3 +225,9 @@ def test_invalid_arguments_raise(rng):
         bp.graph.distributed_edge_features(labels, rng.standard_normal((8, 7)).astype("float64"))
     with pytest.raises(ValueError, match="integer"):
         bp.graph.distributed_rag(data)
+    affinities = rng.standard_normal((2, 8, 8)).astype("float64")
+    with pytest.raises(ValueError, match="integer values"):
+        bp.graph.distributed_edge_features(labels, affinities, feature_type="affinity",
+                                           offsets=[[-1, 0], [0, -1.5]])
+    bp.graph.distributed_edge_features(labels, affinities, feature_type="affinity",
+                                       offsets=[[-1.0, 0.0], [0.0, -1.0]])

@@ -60,8 +60,9 @@ def _offset_halo(offsets: Sequence[Sequence[int]], ndim: int) -> List[int]:
 
 def _block_extract(labels: np.ndarray, data: Optional[np.ndarray], feature_type: str,
                    offsets: Optional[Sequence[Sequence[int]]], own_begin: Sequence[int],
-                   own_shape: Sequence[int]) -> Tuple[np.ndarray, Optional[np.ndarray],
-                                                      Optional[np.ndarray], int]:
+                   own_shape: Sequence[int],
+                   number_of_threads: int) -> Tuple[np.ndarray, Optional[np.ndarray],
+                                                    Optional[np.ndarray], int]:
     """Extract one (haloed) block's owned edges, partial stats and label max.
 
     Shared by the direct fast path and the per-block compute function, so ``direct == blocked`` holds
@@ -69,6 +70,10 @@ def _block_extract(labels: np.ndarray, data: Optional[np.ndarray], feature_type:
     the owned nearest-neighbor edges (feed the global graph); ``stats_edges`` / ``stats`` are the
     edges / partial statistics for the feature fold (``None`` for the graph-only pass); ``local_max``
     is the maximum label id in the block (folds the node-count reduction into this pass).
+
+    ``number_of_threads`` is the native thread count of each ``bioimage_cpp`` call (``0`` uses all
+    available CPUs). The runner ``threadpoolctl`` limit does not control these threads, so runner
+    workers must pass ``1``.
     """
     if labels.dtype not in _SUPPORTED_LABEL_DTYPES:
         labels = labels.astype("uint64")
@@ -77,16 +82,32 @@ def _block_extract(labels: np.ndarray, data: Optional[np.ndarray], feature_type:
     if feature_type == "edge_map":
         # The stats primitive's edges equal block_region_adjacency_edges for the block, so one call
         # yields both the graph edges and the feature stats.
-        edges, stats = dist.block_edge_map_stats(labels, data, own_begin, own_shape)
+        edges, stats = dist.block_edge_map_stats(labels, data, own_begin, own_shape,
+                                                 number_of_threads=number_of_threads)
         return edges, edges, stats, local_max
     if feature_type == "affinity":
         # The affinity stats edges may include long-range-only pairs, so the graph must come from the
         # nearest-neighbor extraction; long-range pairs are dropped by merge_block_edge_stats.
-        graph_edges = dist.block_region_adjacency_edges(labels, own_begin, own_shape)
-        stats_edges, stats = dist.block_affinity_stats(labels, data, offsets, own_begin, own_shape)
+        graph_edges = dist.block_region_adjacency_edges(labels, own_begin, own_shape,
+                                                        number_of_threads=number_of_threads)
+        stats_edges, stats = dist.block_affinity_stats(labels, data, offsets, own_begin, own_shape,
+                                                       number_of_threads=number_of_threads)
         return graph_edges, stats_edges, stats, local_max
-    graph_edges = dist.block_region_adjacency_edges(labels, own_begin, own_shape)
+    graph_edges = dist.block_region_adjacency_edges(labels, own_begin, own_shape,
+                                                    number_of_threads=number_of_threads)
     return graph_edges, None, None, local_max
+
+
+def _to_integer_offsets(offsets: Sequence[Sequence[int]]) -> List[List[int]]:
+    """Convert the affinity offsets to nested integer lists; reject non-integral values."""
+    result = []
+    for offset in offsets:
+        values = np.asarray(offset)
+        if values.dtype.kind not in "iu":
+            if values.dtype.kind != "f" or not np.all(np.mod(values, 1) == 0):
+                raise ValueError(f"offsets must contain integer values, got offset {list(offset)}.")
+        result.append([int(v) for v in values])
+    return result
 
 
 def _make_compute(feature_type: str, offsets: Optional[Sequence[Sequence[int]]],
@@ -115,7 +136,8 @@ def _make_compute(feature_type: str, offsets: Optional[Sequence[Sequence[int]]],
                 data = np.ascontiguousarray(data_src[(slice(None),) + outer])
             else:
                 data = np.ascontiguousarray(data_src[outer])
-        return _block_extract(labels, data, feature_type, offsets, own_begin, own_shape)
+        return _block_extract(labels, data, feature_type, offsets, own_begin, own_shape,
+                              number_of_threads=1)
 
     return _compute
 
@@ -220,7 +242,8 @@ def _run(labels: SourceLike, data: Optional[SourceLike], feature_type: str,
                 data_src[(slice(None),) + full_roi(ndim)] if feature_type == "affinity"
                 else data_src[full_roi(ndim)])
         shape = [int(s) for s in labels_src.shape]
-        results = [_block_extract(labels_arr, data_arr, feature_type, offsets, [0] * ndim, shape)]
+        results = [_block_extract(labels_arr, data_arr, feature_type, offsets, [0] * ndim, shape,
+                                  number_of_threads=0)]
     else:
         runner = get_runner(job_type, job_config)
         data_handle = capture_source(data_src, job_type) if data_src is not None else None
@@ -256,8 +279,10 @@ def distributed_rag(
     Args:
         labels: The input segmentation (a numpy/zarr/n5 array or a `Source`); must be an integer 2D
             or 3D label image with **globally consistent** ids (the same id in every block).
-        block_shape: Shape of the processing blocks. Defaults to the input chunk shape; required for
-            unchunked data.
+        block_shape: Shape of the processing blocks. Block-wise execution uses the input chunk
+            shape by default; unchunked data needs an explicit value. With ``job_type="local"``,
+            ``num_workers=1`` and no ``block_shape``, the function reads the whole input into
+            memory, also for chunked sources. Pass a ``block_shape`` to process block-wise.
         n_nodes: The number of graph nodes. Defaults to ``max(label) + 1`` (derived in the block
             pass). If given, must be at least ``max(label) + 1``.
         num_workers: Number of parallel workers (threads for ``local``, tasks for distributed
@@ -304,8 +329,10 @@ def distributed_edge_features(
             ignored otherwise. The halo is sized from them (``max(1, max |offset|)`` per axis).
         complex_features: If ``False`` the features are ``(E, 2)`` columns ``[mean, size]``; if
             ``True`` they are ``(E, 5)`` columns ``[mean, std, min, max, size]``.
-        block_shape: Shape of the processing blocks. Defaults to the input chunk shape; required for
-            unchunked data.
+        block_shape: Shape of the processing blocks. Block-wise execution uses the input chunk
+            shape by default; unchunked data needs an explicit value. With ``job_type="local"``,
+            ``num_workers=1`` and no ``block_shape``, the function reads the whole input into
+            memory, also for chunked sources. Pass a ``block_shape`` to process block-wise.
         n_nodes: The number of graph nodes. Defaults to ``max(label) + 1`` (derived in the block
             pass). If given, must be at least ``max(label) + 1``.
         num_workers: Number of parallel workers (threads for ``local``, tasks for distributed
@@ -318,8 +345,9 @@ def distributed_edge_features(
         the ``(number_of_edges, k)`` feature array (rows aligned to the graph edge ids).
 
     Raises:
-        ValueError: If ``feature_type`` is unknown, or ``offsets`` is missing for the affinity
-            feature type, or the data shape is incompatible with the labels.
+        ValueError: If ``feature_type`` is unknown, or ``offsets`` is missing or contains
+            non-integer values for the affinity feature type, or the data shape is incompatible
+            with the labels.
     """
     if feature_type not in _FEATURE_TYPES:
         types = ", ".join(_FEATURE_TYPES)
@@ -327,7 +355,7 @@ def distributed_edge_features(
     if feature_type == "affinity":
         if offsets is None:
             raise ValueError("offsets is required for feature_type='affinity'.")
-        offsets = [[int(v) for v in offset] for offset in offsets]
+        offsets = _to_integer_offsets(offsets)
         if not offsets:
             raise ValueError("offsets must not be empty.")
         if any(len(offset) != as_source(labels).ndim for offset in offsets):

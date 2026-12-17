@@ -154,6 +154,9 @@ def test_blockwise_multicut_invalid_args():
         blockwise_multicut(graph, costs, sp, block_shape=_BLOCK_SHAPE, n_levels=0)
     with pytest.raises(ValueError):
         blockwise_multicut(graph, costs, sp, block_shape=(16, 16, 16), n_levels=1)
+    with pytest.raises(ValueError, match="integer node ids"):
+        blockwise_lifted_multicut(graph, costs, np.array([[0.5, 3.0]]), np.array([1.0]), sp,
+                                  block_shape=_BLOCK_SHAPE)
 
 
 def test_blockwise_multicut_exported():

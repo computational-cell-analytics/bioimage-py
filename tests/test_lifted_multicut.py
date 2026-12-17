@@ -60,6 +60,18 @@ def test_get_lifted_multicut_solver_dispatch():
         get_lifted_multicut_solver("not-a-solver")
 
 
+def test_lifted_uv_ids_must_be_integral():
+    graph, _ = _line_graph(4)
+    costs = np.full(graph.number_of_edges, 5.0)
+    lifted_costs = np.array([-50.0])
+
+    with pytest.raises(ValueError, match="integer node ids"):
+        lifted_multicut_gaec(graph, costs, np.array([[0.9, 3.2]]), lifted_costs)
+
+    node_labels = np.asarray(lifted_multicut_gaec(graph, costs, np.array([[0.0, 3.0]]), lifted_costs))
+    assert node_labels[0] != node_labels[3]
+
+
 def test_lifted_edges_from_node_labels():
     # Path 0-1-2-3-4; labels split ends (1 vs 2), middle ignored (0).
     graph, _ = _line_graph(5)

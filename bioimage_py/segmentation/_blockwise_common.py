@@ -79,18 +79,21 @@ def _remap_edges_sum_costs(uv_ids: np.ndarray, new_labels: np.ndarray,
 
     Builds one row per unique pair of distinct supernodes (self-loops are dropped) and sums the costs
     of all original edges mapping onto that pair. Replaces nifty's ``EdgeMapping``.
+
+    The summed costs are ``float64`` for every input dtype. A sum in a narrow input dtype can
+    overflow and change the sign of a cost.
     """
     uv_ids = np.asarray(uv_ids)
     costs = np.asarray(costs)
     if uv_ids.size == 0:
-        return uv_ids.reshape(0, 2).astype("uint64"), np.zeros(0, dtype=costs.dtype)
+        return uv_ids.reshape(0, 2).astype("uint64"), np.zeros(0, dtype="float64")
 
     remapped = new_labels[uv_ids]
     keep = remapped[:, 0] != remapped[:, 1]
     remapped = remapped[keep]
     sub_costs = costs[keep]
     if remapped.shape[0] == 0:
-        return np.zeros((0, 2), dtype="uint64"), np.zeros(0, dtype=sub_costs.dtype)
+        return np.zeros((0, 2), dtype="uint64"), np.zeros(0, dtype="float64")
 
     # canonicalize each row so the same undirected edge always maps to the same key
     u = np.minimum(remapped[:, 0], remapped[:, 1]).astype(np.int64)
@@ -100,7 +103,7 @@ def _remap_edges_sum_costs(uv_ids: np.ndarray, new_labels: np.ndarray,
 
     unique_key, inverse = np.unique(key, return_inverse=True)
     inverse = np.reshape(inverse, -1)
-    new_costs = np.zeros(unique_key.size, dtype=sub_costs.dtype)
+    new_costs = np.zeros(unique_key.size, dtype="float64")
     np.add.at(new_costs, inverse, sub_costs)
 
     new_u = (unique_key // n_new).astype("uint64")

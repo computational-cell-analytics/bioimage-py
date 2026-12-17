@@ -22,6 +22,7 @@ from ..runner.config import RunnerConfig
 from ..sources import SourceLike, as_source
 from ._blockwise_common import (as_undirected_graph, lifted_solver_by_name, reduce_problem,
                                 solve_subproblems_distributed)
+from .lifted_multicut import _as_lifted_uv_ids
 
 __all__ = ["blockwise_lifted_multicut"]
 
@@ -72,14 +73,15 @@ def blockwise_lifted_multicut(
         The node label solution (a dense 1D array indexed by node id == segment id).
 
     Raises:
-        ValueError: If ``n_levels < 1`` or ``block_shape`` does not match the segmentation ndim.
+        ValueError: If ``n_levels < 1``, ``block_shape`` does not match the segmentation ndim, or
+            ``lifted_uv_ids`` contains non-integer node ids.
     """
     if n_levels < 1:
         raise ValueError(f"n_levels must be >= 1, got {n_levels}.")
 
     graph = as_undirected_graph(graph)
     costs = np.asarray(costs)
-    lifted_uv_ids = np.asarray(lifted_uv_ids, dtype="uint64").reshape(-1, 2)
+    lifted_uv_ids = _as_lifted_uv_ids(lifted_uv_ids).reshape(-1, 2)
     lifted_costs = np.asarray(lifted_costs, dtype="float64")
     seg_src = as_source(segmentation)
     shape = tuple(int(s) for s in seg_src.shape)

@@ -30,6 +30,15 @@ __all__ = [
 ]
 
 
+def _as_lifted_uv_ids(lifted_uv_ids: np.ndarray) -> np.ndarray:
+    """Return the lifted edges as a ``uint64`` array; reject non-integral endpoints."""
+    lifted_uv_ids = np.asarray(lifted_uv_ids)
+    if lifted_uv_ids.dtype.kind not in "iu":
+        if lifted_uv_ids.dtype.kind != "f" or not np.all(np.mod(lifted_uv_ids, 1) == 0):
+            raise ValueError("lifted_uv_ids must contain integer node ids.")
+    return lifted_uv_ids.astype("uint64")
+
+
 def _to_lifted_objective(graph, costs: np.ndarray, lifted_uv_ids: np.ndarray,
                          lifted_costs: np.ndarray):
     """Build a ``bic.graph.lifted_multicut.LiftedMulticutObjective`` from a graph, costs and lifted arrays."""
@@ -41,7 +50,7 @@ def _to_lifted_objective(graph, costs: np.ndarray, lifted_uv_ids: np.ndarray,
         )
     return bic.graph.lifted_multicut.LiftedMulticutObjective(
         graph_, costs,
-        lifted_uvs=np.asarray(lifted_uv_ids, dtype="uint64"),
+        lifted_uvs=_as_lifted_uv_ids(lifted_uv_ids),
         lifted_costs=np.asarray(lifted_costs),
     )
 
