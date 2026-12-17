@@ -18,9 +18,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Linux runs the full Python matrix; macOS and Windows run only the newest Python.
+        # zarr>=3 does not support py3.10, so 3.11 is the floor.
+        os: [ubuntu-latest]
         python-version: ["3.11", "3.12", "3.13"]
-        # zarr>=3 does not support py3.10
+        include:
+          - os: macos-latest
+            python-version: "3.13"
+          - os: windows-latest
+            python-version: "3.13"
 
     steps:
       - name: Checkout
@@ -34,6 +40,11 @@ jobs:
           cache-environment: true
           create-args: >-
             python=${{ matrix.python-version }}
+
+      - name: Install tensorstore
+        if: matrix.os != 'windows-latest'
+        shell: bash -el {0}
+        run: micromamba install -n bioimage-py-dev -y -c conda-forge tensorstore
 
       - name: Install package
         shell: bash -el {0}

@@ -9,6 +9,7 @@ dependencies:
   - bioimage-cpp
   - numpy
   - pandas
+  - pyarrow
   - scikit-image >=0.20
   - cloudpickle
   - tqdm
@@ -21,6 +22,7 @@ dependencies:
   - imageio
   - tifffile
   - nibabel
+  # tensorstore has no win-64 conda-forge build; installed separately on non-Windows in CI
   # test
   - pytest
   - scipy
