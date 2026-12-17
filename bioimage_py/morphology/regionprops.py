@@ -623,6 +623,7 @@ def _dataframe_regionprops(
     output_path: Optional[str],
     num_workers: int,
     job_type: str,
+    name: str,
     job_config: Optional[RunnerConfig],
     item_ids: Optional[Sequence[int]],
     resume_from: Optional[str],
@@ -668,7 +669,7 @@ def _dataframe_regionprops(
         resume_from=resume_from,
         num_workers=num_workers,
         has_return_val=True,
-        name="regionprops",
+        name=name,
         pre_cleanup=pre_cleanup,
     )
     out = pd.DataFrame(results)
@@ -694,6 +695,7 @@ def _file_backed_regionprops(
     provenance: Optional[Mapping[str, Any]],
     num_workers: int,
     job_type: str,
+    name: str,
     job_config: Optional[RunnerConfig],
     resume_from: Optional[str],
     pre_cleanup: Optional[Callable[[str], None]],
@@ -849,7 +851,7 @@ def _file_backed_regionprops(
     return runner.map_batches(
         functools.partial(_regionprops_batch, ctx=ctx),
         num_workers=num_workers,
-        name="regionprops",
+        name=name,
         pre_cleanup=pre_cleanup,
         resume_from=resume_from,
         result_sink=dataset,
@@ -877,6 +879,7 @@ def regionprops(
     item_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
     pre_cleanup: Optional[Callable[[str], None]] = None,
+    verbose: bool = True,
 ) -> Union["pd.DataFrame", TableDataset]:
     """Compute per-object features for a labeled image.
 
@@ -905,11 +908,14 @@ def regionprops(
         item_ids: DataFrame-path row indices to process. Do not use with ``output_table``.
         resume_from: Preserved distributed run folder.
         pre_cleanup: Callback that runs before distributed temporary-folder cleanup.
+        verbose: Show a progress bar for local execution. Distributed backends always report progress.
 
     Returns:
         A DataFrame, or a `TableDataset` when ``output_table`` is set.
     """
+    job_type = job_type.lower()
     check_rerun_args(job_type, resume_from, item_ids, subset_name="item_ids")
+    name = "regionprops" if verbose or job_type != "local" else ""
     src = as_source(input)
     if not np.issubdtype(np.dtype(src.dtype), np.integer):
         raise ValueError(f"regionprops expects an integer label image, got dtype {src.dtype}.")
@@ -940,6 +946,7 @@ def regionprops(
             provenance=provenance,
             num_workers=num_workers,
             job_type=job_type,
+            name=name,
             job_config=job_config,
             resume_from=resume_from,
             pre_cleanup=pre_cleanup,
@@ -964,6 +971,7 @@ def regionprops(
         output_path=output_path,
         num_workers=num_workers,
         job_type=job_type,
+        name=name,
         job_config=job_config,
         item_ids=item_ids,
         resume_from=resume_from,
