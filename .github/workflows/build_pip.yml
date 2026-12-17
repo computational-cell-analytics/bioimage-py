@@ -20,7 +20,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         # Trimmed to the newest supported Python only to save CI budget; the conda
-        # workflow keeps the full 3.11-3.13 matrix for lower-bound coverage.
+        # workflow keeps the full 3.11-3.13 matrix on Linux for lower-bound coverage.
         # (zarr>=3 does not support py3.10, so 3.11 is the floor.)
         python-version: ["3.13"]
 
