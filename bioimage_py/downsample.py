@@ -10,6 +10,7 @@ from numbers import Integral
 from typing import Optional, Sequence, Tuple, Union
 
 from .copy import _copy_source
+from .progress import ProgressLike
 from .runner.config import RunnerConfig
 from .sources import SourceLike, as_source
 from .util import downscale_shape
@@ -35,6 +36,7 @@ def downsample(
     mask: Optional[SourceLike] = None,
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
+    progress: ProgressLike = None,
 ) -> SourceLike:
     """Downsample a source by an integer factor, block-wise.
 
@@ -69,6 +71,8 @@ def downsample(
         resume_from: Distributed only; the preserved temp folder of a failed run to resume (see
             ``runner.run``); the missing blocks are written into ``output``. Mutually exclusive
             with ``block_ids``.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The output array (the provided ``output``, or a newly allocated numpy array).
@@ -93,4 +97,4 @@ def downsample(
     wrapped = ResizedSource(src, target_shape, order=order, anti_aliasing=anti_aliasing)
     return _copy_source(wrapped, output, block_shape=block_shape, job_type=job_type,
                         job_config=job_config, num_workers=num_workers, mask=mask, name="downsample",
-                        block_ids=block_ids, resume_from=resume_from)
+                        block_ids=block_ids, resume_from=resume_from, progress=progress)

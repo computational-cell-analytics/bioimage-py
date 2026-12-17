@@ -14,6 +14,7 @@ from typing import Callable, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ..progress import ProgressLike
 from ..runner import get_runner
 from ..runner.config import RunnerConfig
 from ..sources import Source, SourceLike, as_source
@@ -66,6 +67,7 @@ def segmentation_filter(
     mask: Optional[SourceLike] = None,
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
+    progress: ProgressLike = None,
 ) -> SourceLike:
     """Filter a segmentation with a custom per-block criterion, block-wise.
 
@@ -90,6 +92,8 @@ def segmentation_filter(
             Mutually exclusive with ``resume_from``.
         resume_from: Distributed only; the preserved temp folder of a failed run to resume (see
             ``runner.run``). Mutually exclusive with ``block_ids``.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The output array (the provided ``output``, or a newly allocated numpy array).
@@ -123,7 +127,7 @@ def segmentation_filter(
     runner = get_runner(job_type, job_config)
     runner.run(_make_filter_block(filter_function, relabel), [input], outputs=[out_array],
                block_shape=block_shape, mask=mask, num_workers=num_workers,
-               block_ids=block_ids, resume_from=resume_from, name="segmentation_filter")
+               block_ids=block_ids, resume_from=resume_from, name="segmentation_filter", progress=progress)
     return out_array
 
 
@@ -166,6 +170,7 @@ def size_filter(
     job_config: Optional[RunnerConfig] = None,
     num_workers: int = 1,
     mask: Optional[SourceLike] = None,
+    progress: ProgressLike = None,
 ) -> SourceLike:
     """Remove objects smaller than ``min_size`` and/or larger than ``max_size`` from a segmentation.
 
@@ -189,6 +194,8 @@ def size_filter(
         num_workers: Number of parallel workers (threads for ``local``, tasks for distributed
             backends).
         mask: Optional binary mask; out-of-mask output voxels are left unchanged.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The output array (the provided ``output``, or a newly allocated numpy array).
@@ -201,7 +208,7 @@ def size_filter(
 
     # Pass 1: unique ids with their sizes.
     ids, counts = unique(input, return_counts=True, block_shape=block_shape, job_type=job_type,
-                         job_config=job_config, num_workers=num_workers, mask=mask)
+                         job_config=job_config, num_workers=num_workers, mask=mask, progress=progress)
 
     # In-process: ids to discard and the consecutive relabeling of the survivors.
     discard = np.zeros(ids.shape, dtype=bool)
@@ -222,4 +229,4 @@ def size_filter(
 
     return segmentation_filter(input, _make_size_filter(filter_ids), output, relabel=relabel_fn,
                                block_shape=block_shape, job_type=job_type, job_config=job_config,
-                               num_workers=num_workers, mask=mask)
+                               num_workers=num_workers, mask=mask, progress=progress)

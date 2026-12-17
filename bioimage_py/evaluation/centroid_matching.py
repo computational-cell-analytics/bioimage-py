@@ -22,6 +22,7 @@ from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import cdist
 
 from ..morphology import morphology
+from ..progress import ProgressLike
 from ..runner.config import RunnerConfig
 from ..sources import SourceLike
 from .matching import _f1, _precision, _recall, _segmentation_accuracy
@@ -62,10 +63,11 @@ def _centroids(
     job_type: str,
     job_config: Optional[RunnerConfig],
     mask: Optional[SourceLike],
+    progress: ProgressLike = None,
 ) -> np.ndarray:
     """Per-object centers of mass of ``segmentation`` as a ``(N, ndim)`` voxel-coordinate array."""
     table = morphology(segmentation, num_workers=num_workers, block_shape=block_shape,
-                       job_type=job_type, job_config=job_config, mask=mask)
+                       job_type=job_type, job_config=job_config, mask=mask, progress=progress)
     if ignore_label is not None:
         table = table[table["label"] != ignore_label]
     com_columns = [column for column in table.columns if column.startswith("com_")]
@@ -134,6 +136,7 @@ def centroid_matching(
     job_type: str = "local",
     job_config: Optional[RunnerConfig] = None,
     mask: Optional[SourceLike] = None,
+    progress: ProgressLike = None,
 ) -> Dict[str, float]:
     """Compute object-matching scores between two segmentations by centroid distance.
 
@@ -156,13 +159,15 @@ def centroid_matching(
         job_type: Execution backend: one of ``"local"``, ``"subprocess"`` or ``"slurm"``.
         job_config: Backend configuration (a `RunnerConfig` / `SlurmConfig`).
         mask: Optional binary mask; voxels outside the mask are excluded.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         A mapping with keys ``precision``, ``recall``, ``segmentation_accuracy`` and ``f1``.
     """
     coords_a = _centroids(segmentation, ignore_label, num_workers, block_shape, job_type, job_config,
-                          mask)
+                          mask, progress)
     coords_b = _centroids(groundtruth, ignore_label, num_workers, block_shape, job_type, job_config,
-                          mask)
+                          mask, progress)
     return coordinate_matching(coords_a, coords_b, distance_threshold=distance_threshold,
                                resolution=resolution)

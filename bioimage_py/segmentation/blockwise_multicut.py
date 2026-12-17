@@ -21,6 +21,7 @@ from typing import Optional, Sequence, Tuple
 
 import numpy as np
 
+from ..progress import ProgressLike
 from ..runner import get_runner
 from ..runner.config import RunnerConfig
 from ..sources import SourceLike, as_source
@@ -42,6 +43,7 @@ def blockwise_multicut(
     num_workers: int = 1,
     job_type: str = "local",
     job_config: Optional[RunnerConfig] = None,
+    progress: ProgressLike = None,
 ) -> np.ndarray:
     """Solve the multicut problem block-wise (hierarchical domain decomposition).
 
@@ -69,6 +71,8 @@ def blockwise_multicut(
             backends).
         job_type: Execution backend: one of ``"local"``, ``"subprocess"`` or ``"slurm"``.
         job_config: Backend configuration (a `RunnerConfig` / `SlurmConfig`).
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The node label solution (a dense 1D array indexed by node id == segment id).
@@ -103,7 +107,7 @@ def blockwise_multicut(
             runner, graph_, costs_, seg_src, labels,
             block_shape=level_block_shape, halo=halo, internal_solver=internal_solver,
             num_workers=num_workers, job_type=job_type, tmp_dir=tmp_dir,
-            name=f"blockwise-multicut-l{level}",
+            name=f"blockwise-multicut-l{level}", progress=progress,
         )
         graph_, costs_, new_labels = reduce_problem(graph_, costs_, merge_mask)
         labels = new_labels if labels is None else new_labels[labels]

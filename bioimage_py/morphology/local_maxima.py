@@ -14,6 +14,7 @@ from typing import Optional, Sequence, Tuple
 import numpy as np
 from skimage.feature import peak_local_max
 
+from ..progress import ProgressLike
 from ..runner import get_runner
 from ..runner.config import RunnerConfig
 from ..sources import Source, SourceLike, as_source
@@ -56,6 +57,7 @@ def find_local_maxima(
     num_workers: int = 1,
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
+    progress: ProgressLike = None,
 ) -> np.ndarray:
     """Find local maxima of the data, block-wise (based on ``skimage.feature.peak_local_max``).
 
@@ -75,6 +77,8 @@ def find_local_maxima(
             returned. Mutually exclusive with ``resume_from``.
         resume_from: Distributed only; the preserved temp folder of a failed run to resume (see
             ``runner.run``). Mutually exclusive with ``block_ids``.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         An ``(n_maxima, ndim)`` array of the detected maxima coordinates.
@@ -91,7 +95,7 @@ def find_local_maxima(
     results = runner.run(_make_local_maxima(min_distance, threshold_abs, threshold_rel),
                          [input], block_shape=block_shape, halo=halo, num_workers=num_workers,
                          block_ids=block_ids, resume_from=resume_from, has_return_val=True,
-                         name="find_local_maxima")
+                         name="find_local_maxima", progress=progress)
     results = [r for r in results if r is not None]
     if not results:
         return np.zeros((0, ndim), dtype="int64")

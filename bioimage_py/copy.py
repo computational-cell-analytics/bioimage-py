@@ -12,6 +12,7 @@ from typing import Optional, Sequence, Tuple
 
 import numpy as np
 
+from .progress import ProgressLike
 from .runner import get_runner
 from .runner.config import RunnerConfig
 from .sources import Source, SourceLike, as_source
@@ -52,6 +53,7 @@ def _copy_source(
     name: str,
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
+    progress: ProgressLike = None,
 ) -> SourceLike:
     """Materialize ``input`` into ``output`` block-wise (shared by :func:`copy` and downsample).
 
@@ -88,7 +90,7 @@ def _copy_source(
     runner = get_runner(job_type, job_config)
     runner.run(compute, [src], outputs=[out], block_shape=block_shape,
                mask=mask, num_workers=num_workers, block_ids=block_ids, resume_from=resume_from,
-               name=name)
+               name=name, progress=progress)
     return out_array
 
 
@@ -103,6 +105,7 @@ def copy(
     mask: Optional[SourceLike] = None,
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
+    progress: ProgressLike = None,
 ) -> SourceLike:
     """Copy a source into an output, block-wise.
 
@@ -130,10 +133,12 @@ def copy(
         resume_from: Distributed only; the preserved temp folder of a failed run to resume (see
             ``runner.run``); the missing blocks are written into ``output``. Mutually exclusive
             with ``block_ids``.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The output array (the provided ``output``, or a newly allocated numpy array).
     """
     return _copy_source(input, output, block_shape=block_shape, job_type=job_type,
                         job_config=job_config, num_workers=num_workers, mask=mask, name="copy",
-                        block_ids=block_ids, resume_from=resume_from)
+                        block_ids=block_ids, resume_from=resume_from, progress=progress)

@@ -6,6 +6,7 @@ from typing import NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ..progress import ProgressLike
 from ..runner import get_runner
 from ..runner.config import RunnerConfig
 from ..runner.reducer import DEFAULT_REDUCTION_BATCH_SIZE, _normalize_reduction_batch_size
@@ -153,6 +154,8 @@ def max(
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
     reduction_batch_size: int = DEFAULT_REDUCTION_BATCH_SIZE,
+    *,
+    progress: ProgressLike = None,
 ) -> float:
     """Compute the maximum value of the data, optionally restricted to a mask.
 
@@ -169,6 +172,8 @@ def max(
         resume_from: Distributed only; the preserved temp folder of a failed run to resume and
             merge (see ``runner.run``). Mutually exclusive with ``block_ids``.
         reduction_batch_size: Block results per durable reducer batch.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The maximum value.
@@ -182,7 +187,7 @@ def max(
     result = runner.run(_max_block, [input], num_workers=num_workers, block_shape=block_shape,
                         mask=mask, block_ids=block_ids, resume_from=resume_from,
                         has_return_val=True, name="max", reducer=_MaximumReducer(),
-                        reduction_batch_size=reduction_batch_size)
+                        reduction_batch_size=reduction_batch_size, progress=progress)
     if result is None:
         raise ValueError("No values within the mask; cannot compute a maximum.")
     return float(result)
@@ -209,6 +214,8 @@ def min_and_max(
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
     reduction_batch_size: int = DEFAULT_REDUCTION_BATCH_SIZE,
+    *,
+    progress: ProgressLike = None,
 ) -> Tuple[float, float]:
     """Compute the (minimum, maximum) of the data, optionally restricted to a mask.
 
@@ -225,6 +232,8 @@ def min_and_max(
         resume_from: Distributed only; the preserved temp folder of a failed run to resume and
             merge (see ``runner.run``). Mutually exclusive with ``block_ids``.
         reduction_batch_size: Block results per durable reducer batch.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The minimum and maximum values, as a ``(min, max)`` tuple.
@@ -240,7 +249,7 @@ def min_and_max(
         _min_and_max_block, [input], num_workers=num_workers, block_shape=block_shape,
         mask=mask, block_ids=block_ids, resume_from=resume_from, has_return_val=True,
         name="min_and_max", reducer=_MinMaxReducer(),
-        reduction_batch_size=reduction_batch_size,
+        reduction_batch_size=reduction_batch_size, progress=progress,
     )
     if result is None:
         raise ValueError("No values within the mask; cannot compute min/max.")
@@ -257,6 +266,8 @@ def min(
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
     reduction_batch_size: int = DEFAULT_REDUCTION_BATCH_SIZE,
+    *,
+    progress: ProgressLike = None,
 ) -> float:
     """Compute the minimum value of the data, optionally restricted to a mask.
 
@@ -273,13 +284,15 @@ def min(
         resume_from: Distributed only; the preserved temp folder of a failed run to resume and
             merge (see ``runner.run``). Mutually exclusive with ``block_ids``.
         reduction_batch_size: Block results per durable reducer batch.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The minimum value.
     """
     return min_and_max(
         input, num_workers, block_shape, job_type, job_config, mask, block_ids,
-        resume_from, reduction_batch_size,
+        resume_from, reduction_batch_size, progress=progress,
     )[0]
 
 
@@ -304,6 +317,8 @@ def mean_and_std(
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
     reduction_batch_size: int = DEFAULT_REDUCTION_BATCH_SIZE,
+    *,
+    progress: ProgressLike = None,
 ) -> Tuple[float, float]:
     """Compute the (mean, standard deviation) of the data, optionally restricted to a mask.
 
@@ -323,6 +338,8 @@ def mean_and_std(
         resume_from: Distributed only; the preserved temp folder of a failed run to resume and
             merge (see ``runner.run``). Mutually exclusive with ``block_ids``.
         reduction_batch_size: Block results per durable reducer batch.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The mean and standard deviation, as a ``(mean, std)`` tuple.
@@ -338,7 +355,7 @@ def mean_and_std(
         _mean_and_std_block, [input], num_workers=num_workers, block_shape=block_shape,
         mask=mask, block_ids=block_ids, resume_from=resume_from, has_return_val=True,
         name="mean_and_std", reducer=_MomentsReducer(),
-        reduction_batch_size=reduction_batch_size,
+        reduction_batch_size=reduction_batch_size, progress=progress,
     )
     if result is None:
         raise ValueError("No values within the mask; cannot compute mean/std.")
@@ -355,6 +372,8 @@ def mean(
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
     reduction_batch_size: int = DEFAULT_REDUCTION_BATCH_SIZE,
+    *,
+    progress: ProgressLike = None,
 ) -> float:
     """Compute the mean of the data, optionally restricted to a mask.
 
@@ -371,13 +390,15 @@ def mean(
         resume_from: Distributed only; the preserved temp folder of a failed run to resume and
             merge (see ``runner.run``). Mutually exclusive with ``block_ids``.
         reduction_batch_size: Block results per durable reducer batch.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The mean value.
     """
     return mean_and_std(
         input, num_workers, block_shape, job_type, job_config, mask, block_ids,
-        resume_from, reduction_batch_size,
+        resume_from, reduction_batch_size, progress=progress,
     )[0]
 
 
@@ -391,6 +412,8 @@ def std(
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
     reduction_batch_size: int = DEFAULT_REDUCTION_BATCH_SIZE,
+    *,
+    progress: ProgressLike = None,
 ) -> float:
     """Compute the standard deviation of the data, optionally restricted to a mask.
 
@@ -407,11 +430,13 @@ def std(
         resume_from: Distributed only; the preserved temp folder of a failed run to resume and
             merge (see ``runner.run``). Mutually exclusive with ``block_ids``.
         reduction_batch_size: Block results per durable reducer batch.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The standard deviation.
     """
     return mean_and_std(
         input, num_workers, block_shape, job_type, job_config, mask, block_ids,
-        resume_from, reduction_batch_size,
+        resume_from, reduction_batch_size, progress=progress,
     )[1]

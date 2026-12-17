@@ -18,6 +18,7 @@ from typing import Optional, Sequence, Tuple
 import bioimage_cpp as bic
 import numpy as np
 
+from ..progress import ProgressLike
 from ..runner import get_runner
 from ..runner.config import RunnerConfig
 from ..sources import Source, SourceLike, as_source
@@ -76,6 +77,7 @@ def watershed(
     mask: Optional[SourceLike] = None,
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
+    progress: ProgressLike = None,
 ) -> SourceLike:
     """Compute a seeded watershed over a height map, block-wise.
 
@@ -112,6 +114,8 @@ def watershed(
         resume_from: Distributed only; the preserved temp folder of a failed run to resume (see
             ``runner.run``); the missing blocks are written into ``output``. Mutually exclusive
             with ``block_ids``.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The output array (the provided ``output``, or a newly allocated ``uint64`` numpy array).
@@ -160,5 +164,5 @@ def watershed(
     runner = get_runner(job_type, job_config)
     runner.run(_watershed_block, [input, seeds], outputs=[out_array], halo=halo,
                block_shape=block_shape, mask=mask, num_workers=num_workers,
-               block_ids=block_ids, resume_from=resume_from, name="watershed")
+               block_ids=block_ids, resume_from=resume_from, name="watershed", progress=progress)
     return out_array

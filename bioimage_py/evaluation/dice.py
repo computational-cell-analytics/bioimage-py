@@ -10,6 +10,7 @@ from typing import Callable, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ..progress import ProgressLike
 from ..runner import get_runner
 from ..runner.config import RunnerConfig
 from ..runner.reducer import DEFAULT_REDUCTION_BATCH_SIZE, _normalize_reduction_batch_size
@@ -97,6 +98,7 @@ def dice_score(
     mask: Optional[SourceLike] = None,
     resume_from: Optional[str] = None,
     reduction_batch_size: int = DEFAULT_REDUCTION_BATCH_SIZE,
+    progress: ProgressLike = None,
 ) -> float:
     """Compute the dice score between a (binarized) segmentation and groundtruth.
 
@@ -116,6 +118,8 @@ def dice_score(
         mask: Optional binary mask; voxels outside the mask are excluded.
         resume_from: Distributed only; the preserved temp folder of a failed run to resume.
         reduction_batch_size: Block results per durable reducer batch.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The dice score.
@@ -133,7 +137,7 @@ def dice_score(
             [segmentation, groundtruth], num_workers=num_workers,
             block_shape=block_shape, mask=mask, resume_from=resume_from,
             has_return_val=True, name="dice_score", reducer=_DiceSumsReducer(),
-            reduction_batch_size=reduction_batch_size,
+            reduction_batch_size=reduction_batch_size, progress=progress,
         )
     return float(2.0 * intersection) / float(sum_a + sum_b + _EPS)
 
@@ -193,6 +197,7 @@ def symmetric_best_dice_score(
     job_type: str = "local",
     job_config: Optional[RunnerConfig] = None,
     mask: Optional[SourceLike] = None,
+    progress: ProgressLike = None,
 ) -> float:
     """Compute the symmetric best dice score between two instance segmentations.
 
@@ -207,10 +212,12 @@ def symmetric_best_dice_score(
         job_type: Execution backend: one of ``"local"``, ``"subprocess"`` or ``"slurm"``.
         job_config: Backend configuration (a `RunnerConfig` / `SlurmConfig`).
         mask: Optional binary mask; voxels outside the mask are excluded.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The symmetric best dice score.
     """
     table = build_table(segmentation, groundtruth, num_workers=num_workers, block_shape=block_shape,
-                        job_type=job_type, job_config=job_config, mask=mask)
+                        job_type=job_type, job_config=job_config, mask=mask, progress=progress)
     return best_dice_scores(table, ignore_label=ignore_label)

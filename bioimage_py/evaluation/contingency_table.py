@@ -20,6 +20,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import bioimage_cpp as bic
 
+from ..progress import ProgressLike
 from ..runner import get_runner
 from ..runner.config import RunnerConfig
 from ..sources import Source, SourceLike, as_source
@@ -192,6 +193,8 @@ def contingency_table(
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
     pre_cleanup: Optional[Callable[[str], None]] = None,
+    *,
+    progress: ProgressLike = None,
 ) -> ContingencyTable:
     """Compute the contingency table (sparse overlap counts) between two segmentations.
 
@@ -219,6 +222,8 @@ def contingency_table(
         pre_cleanup: Optional ``pre_cleanup(tmp_folder)`` callback invoked on the orchestrating
             process with the job temp folder right before it is deleted (distributed backends only).
             Ignored for the ``local`` backend and for the direct (single-worker, unchunked) path.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The merged `ContingencyTable`.
@@ -239,7 +244,7 @@ def contingency_table(
         results = runner.run(_contingency_block, [seg_a, seg_b], num_workers=num_workers,
                              block_shape=block_shape, mask=mask, block_ids=block_ids,
                              resume_from=resume_from, has_return_val=True, name="contingency_table",
-                             pre_cleanup=pre_cleanup)
+                             pre_cleanup=pre_cleanup, progress=progress)
         tables = [r for r in results if r is not None]
 
     return _merge_tables(tables)

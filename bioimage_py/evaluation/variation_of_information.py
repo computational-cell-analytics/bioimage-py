@@ -12,6 +12,7 @@ from typing import Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from ..progress import ProgressLike
 from ..runner.config import RunnerConfig
 from ..sources import SourceLike
 from ._common import build_table
@@ -97,6 +98,7 @@ def variation_of_information(
     job_type: str = "local",
     job_config: Optional[RunnerConfig] = None,
     mask: Optional[SourceLike] = None,
+    progress: ProgressLike = None,
 ) -> Tuple[float, float]:
     """Compute the split and merge variation of information between two segmentations.
 
@@ -111,13 +113,15 @@ def variation_of_information(
         job_type: Execution backend: one of ``"local"``, ``"subprocess"`` or ``"slurm"``.
         job_config: Backend configuration (a `RunnerConfig` / `SlurmConfig`).
         mask: Optional binary mask; voxels outside the mask are excluded.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The split variation of information and the merge variation of information.
     """
     table = build_table(segmentation, groundtruth, ignore_seg=ignore_seg, ignore_gt=ignore_gt,
                         num_workers=num_workers, block_shape=block_shape, job_type=job_type,
-                        job_config=job_config, mask=mask)
+                        job_config=job_config, mask=mask, progress=progress)
     return vi_scores(table, use_log2=use_log2)
 
 
@@ -133,6 +137,7 @@ def object_vi(
     job_type: str = "local",
     job_config: Optional[RunnerConfig] = None,
     mask: Optional[SourceLike] = None,
+    progress: ProgressLike = None,
 ) -> "pd.DataFrame":
     """Compute the per-groundtruth-object variation of information between two segmentations.
 
@@ -147,6 +152,8 @@ def object_vi(
         job_type: Execution backend: one of ``"local"``, ``"subprocess"`` or ``"slurm"``.
         job_config: Backend configuration (a `RunnerConfig` / `SlurmConfig`).
         mask: Optional binary mask; voxels outside the mask are excluded.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         A pandas DataFrame with one row per groundtruth object (columns ``label``, ``vi_split``,
@@ -154,5 +161,5 @@ def object_vi(
     """
     table = build_table(segmentation, groundtruth, ignore_seg=ignore_seg, ignore_gt=ignore_gt,
                         num_workers=num_workers, block_shape=block_shape, job_type=job_type,
-                        job_config=job_config, mask=mask)
+                        job_config=job_config, mask=mask, progress=progress)
     return object_vi_scores(table, use_log2=use_log2)

@@ -19,6 +19,7 @@ from typing import Callable, List, Optional, Sequence, Tuple, Union
 import numpy as np
 from numpy.typing import ArrayLike
 
+from ..progress import ProgressLike
 from ..runner import get_runner
 from ..runner.config import RunnerConfig
 from ..sources import Source, SourceLike, as_source
@@ -104,6 +105,7 @@ def apply_operation(
     mask: Optional[SourceLike] = None,
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
+    progress: ProgressLike = None,
 ) -> SourceLike:
     """Apply a binary operation to two operands block-wise.
 
@@ -131,6 +133,8 @@ def apply_operation(
             Mutually exclusive with ``resume_from``.
         resume_from: Distributed only; the preserved temp folder of a failed run to resume (see
             ``runner.run``). Mutually exclusive with ``block_ids``.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The output array (the provided ``output``, or a newly allocated numpy array).
@@ -193,7 +197,8 @@ def apply_operation(
     name = operation if isinstance(operation, str) else "apply_operation"
     runner.run(_make_apply(operation, mode, scalar_y, broadcast_y, broadcast_axes),
                inputs, outputs=[out_array], block_shape=block_shape, mask=mask,
-               num_workers=num_workers, block_ids=block_ids, resume_from=resume_from, name=name)
+               num_workers=num_workers, block_ids=block_ids, resume_from=resume_from, name=name,
+               progress=progress)
     return out_array
 
 
@@ -227,6 +232,7 @@ def isin(
     mask: Optional[SourceLike] = None,
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
+    progress: ProgressLike = None,
 ) -> SourceLike:
     """Compute ``np.isin(x, test_values)`` block-wise (a boolean membership mask).
 
@@ -247,6 +253,8 @@ def isin(
             Mutually exclusive with ``resume_from``.
         resume_from: Distributed only; the preserved temp folder of a failed run to resume (see
             ``runner.run``). Mutually exclusive with ``block_ids``.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The boolean output array (the provided ``output``, or a newly allocated numpy array).
@@ -276,7 +284,8 @@ def isin(
 
     runner = get_runner(job_type, job_config)
     runner.run(_make_isin(values), [x], outputs=[out_array], block_shape=block_shape, mask=mask,
-               num_workers=num_workers, block_ids=block_ids, resume_from=resume_from, name="isin")
+               num_workers=num_workers, block_ids=block_ids, resume_from=resume_from, name="isin",
+               progress=progress)
     return out_array
 
 
@@ -295,10 +304,11 @@ def _make_op(op_name: str) -> Callable:
         mask: Optional[SourceLike] = None,
         block_ids: Optional[Sequence[int]] = None,
         resume_from: Optional[str] = None,
+        progress: ProgressLike = None,
     ) -> SourceLike:
         return apply_operation(x, y, op_name, output, block_shape=block_shape, job_type=job_type,
                                job_config=job_config, num_workers=num_workers, mask=mask,
-                               block_ids=block_ids, resume_from=resume_from)
+                               block_ids=block_ids, resume_from=resume_from, progress=progress)
 
     op.__name__ = op_name
     op.__qualname__ = op_name
@@ -306,7 +316,7 @@ def _make_op(op_name: str) -> Callable:
         f"""Apply ``np.{op_name}`` to two operands block-wise.
 
     A thin wrapper over :func:`apply_operation` with ``operation={op_name!r}``; see it for the full
-    parameter documentation (operands, ``output`` handling, backends, mask and re-run options).
+    parameter documentation (operands, ``output`` handling, backends, mask, re-run and progress options).
     """
     )
     return op

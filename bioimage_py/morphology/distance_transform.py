@@ -17,6 +17,7 @@ from typing import List, Optional, Sequence, Tuple, Union
 import bioimage_cpp as bic
 import numpy as np
 
+from ..progress import ProgressLike
 from ..runner import get_runner
 from ..runner.config import RunnerConfig
 from ..sources import Source, SourceLike, as_source
@@ -91,6 +92,7 @@ def distance_transform(
     num_workers: int = 1,
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
+    progress: ProgressLike = None,
 ) -> Union[SourceLike, Tuple[SourceLike, SourceLike]]:
     """Compute the (halo-based) distance transform of 2D/3D data, block-wise.
 
@@ -122,6 +124,8 @@ def distance_transform(
             Mutually exclusive with ``resume_from``.
         resume_from: Distributed only; the preserved temp folder of a failed run to resume (see
             ``runner.run``). Mutually exclusive with ``block_ids``.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The distances array if only ``return_distances``; the indices array if only
@@ -168,7 +172,7 @@ def distance_transform(
         runner.run(_make_distance_block(sampling, return_distances, return_indices, ndim),
                    [input], outputs=outputs, halo=normalize_halo(halo, ndim), block_shape=block_shape,
                    num_workers=num_workers, block_ids=block_ids, resume_from=resume_from,
-                   name="distance_transform")
+                   name="distance_transform", progress=progress)
 
     if return_distances and return_indices:
         return dist_out, idx_out
@@ -226,6 +230,7 @@ def map_points_to_objects(
     job_config: Optional[RunnerConfig] = None,
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
+    progress: ProgressLike = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Map point coordinates to the nearest object in a segmentation and measure the distance.
 
@@ -250,6 +255,8 @@ def map_points_to_objects(
             Mutually exclusive with ``resume_from``.
         resume_from: Distributed only; the preserved temp folder of a failed run to resume (see
             ``runner.run``). Mutually exclusive with ``block_ids``.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         A ``(object_ids, object_distances)`` tuple, each of length ``n_points``: the id of the nearest
@@ -270,7 +277,7 @@ def map_points_to_objects(
                          [segmentation], block_shape=block_shape,
                          halo=normalize_halo(halo, seg_src.ndim) if has_halo else None,
                          num_workers=num_workers, block_ids=block_ids, resume_from=resume_from,
-                         has_return_val=True, name="map_points_to_objects")
+                         has_return_val=True, name="map_points_to_objects", progress=progress)
 
     object_ids = np.zeros(n_points, dtype=seg_src.dtype)
     object_distances = np.full(n_points, np.inf, dtype="float32")

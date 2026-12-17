@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 
+from ..progress import ProgressLike
 from ..runner import get_runner
 from ..runner._diagnostics import load_manifest
 from ..runner._work import BatchPlan, BoundaryBatchPlan, RegularBatchPlan
@@ -627,6 +628,7 @@ def _dataframe_regionprops(
     item_ids: Optional[Sequence[int]],
     resume_from: Optional[str],
     pre_cleanup: Optional[Callable[[str], None]],
+    progress: ProgressLike = None,
 ) -> "pd.DataFrame":
     ndim = src.ndim
     axes = _axis_names(ndim)
@@ -670,6 +672,7 @@ def _dataframe_regionprops(
         has_return_val=True,
         name=name,
         pre_cleanup=pre_cleanup,
+        progress=progress,
     )
     out = pd.DataFrame(results)
     out = out[_order_columns(axes, compute_surface, ndim)].sort_values("label")
@@ -698,6 +701,7 @@ def _file_backed_regionprops(
     job_config: Optional[RunnerConfig],
     resume_from: Optional[str],
     pre_cleanup: Optional[Callable[[str], None]],
+    progress: ProgressLike = None,
 ) -> TableDataset:
     if isinstance(rows_per_batch, bool) or not isinstance(rows_per_batch, numbers.Integral):
         raise TypeError("rows_per_batch must be an integer.")
@@ -854,6 +858,7 @@ def _file_backed_regionprops(
         pre_cleanup=pre_cleanup,
         resume_from=resume_from,
         result_sink=dataset,
+        progress=progress,
         **batch_arguments,
     )
 
@@ -878,7 +883,7 @@ def regionprops(
     item_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
     pre_cleanup: Optional[Callable[[str], None]] = None,
-    verbose: bool = True,
+    progress: ProgressLike = None,
 ) -> Union["pd.DataFrame", TableDataset]:
     """Compute per-object features for a labeled image.
 
@@ -907,14 +912,15 @@ def regionprops(
         item_ids: DataFrame-path row indices to process. Do not use with ``output_table``.
         resume_from: Preserved distributed run folder.
         pre_cleanup: Callback that runs before distributed temporary-folder cleanup.
-        verbose: Show a progress bar for local execution. Distributed backends always report progress.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         A DataFrame, or a `TableDataset` when ``output_table`` is set.
     """
     job_type = job_type.lower()
     check_rerun_args(job_type, resume_from, item_ids, subset_name="item_ids")
-    name = "regionprops" if verbose or job_type != "local" else ""
+    name = "regionprops"
     src = as_source(input)
     if not np.issubdtype(np.dtype(src.dtype), np.integer):
         raise ValueError(f"regionprops expects an integer label image, got dtype {src.dtype}.")
@@ -949,6 +955,7 @@ def regionprops(
             job_config=job_config,
             resume_from=resume_from,
             pre_cleanup=pre_cleanup,
+            progress=progress,
         )
     if isinstance(table, TableDataset):
         raise ValueError("A TableDataset input requires output_table.")
@@ -975,4 +982,5 @@ def regionprops(
         item_ids=item_ids,
         resume_from=resume_from,
         pre_cleanup=pre_cleanup,
+        progress=progress,
     )

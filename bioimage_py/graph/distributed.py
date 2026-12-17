@@ -29,6 +29,7 @@ from typing import List, Optional, Sequence, Tuple
 import bioimage_cpp as bic
 import numpy as np
 
+from ..progress import ProgressLike
 from ..runner import get_runner
 from ..runner.config import RunnerConfig
 from ..sources import Source, SourceLike, as_source, capture_source, resolve_source
@@ -222,7 +223,7 @@ def _validate_data(data_src: Source, labels_src: Source, feature_type: str,
 def _run(labels: SourceLike, data: Optional[SourceLike], feature_type: str,
          offsets: Optional[Sequence[Sequence[int]]], complex_features: bool,
          block_shape: Optional[Tuple[int, ...]], n_nodes: Optional[int], num_workers: int,
-         job_type: str, job_config: Optional[RunnerConfig]):
+         job_type: str, job_config: Optional[RunnerConfig], progress: ProgressLike = None):
     """Shared driver for the graph-only ("rag") and feature passes (see the public functions)."""
     labels_src = as_source(labels)
     _validate_labels(labels_src)
@@ -250,7 +251,7 @@ def _run(labels: SourceLike, data: Optional[SourceLike], feature_type: str,
         compute = _make_compute(feature_type, offsets, data_handle)
         results = runner.run(compute, [labels], block_shape=block_shape, halo=halo,
                              num_workers=num_workers, has_return_val=True,
-                             name=f"distributed-{feature_type}")
+                             name=f"distributed-{feature_type}", progress=progress)
 
     n_nodes_ = _resolve_n_nodes(results, n_nodes)
     graph = _build_graph(results, n_nodes_)
@@ -268,6 +269,7 @@ def distributed_rag(
     num_workers: int = 1,
     job_type: str = "local",
     job_config: Optional[RunnerConfig] = None,
+    progress: ProgressLike = None,
 ) -> "bic.graph.UndirectedGraph":
     """Build the region adjacency graph of a labeled volume, block-wise.
 
@@ -289,12 +291,14 @@ def distributed_rag(
             backends).
         job_type: Execution backend: one of ``"local"``, ``"subprocess"`` or ``"slurm"``.
         job_config: Backend configuration (a `RunnerConfig` / `SlurmConfig`).
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The whole-volume region adjacency graph as a `bioimage_cpp.graph.UndirectedGraph`.
     """
     return _run(labels, None, "rag", None, False, block_shape, n_nodes, num_workers, job_type,
-                job_config)
+                job_config, progress=progress)
 
 
 def distributed_edge_features(
@@ -309,6 +313,7 @@ def distributed_edge_features(
     num_workers: int = 1,
     job_type: str = "local",
     job_config: Optional[RunnerConfig] = None,
+    progress: ProgressLike = None,
 ) -> Tuple["bic.graph.UndirectedGraph", np.ndarray]:
     """Build the region adjacency graph and its edge features in one block pass.
 
@@ -339,6 +344,8 @@ def distributed_edge_features(
             backends).
         job_type: Execution backend: one of ``"local"``, ``"subprocess"`` or ``"slurm"``.
         job_config: Backend configuration (a `RunnerConfig` / `SlurmConfig`).
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         A tuple ``(graph, features)`` of the whole-volume `bioimage_cpp.graph.UndirectedGraph` and
@@ -361,4 +368,4 @@ def distributed_edge_features(
         if any(len(offset) != as_source(labels).ndim for offset in offsets):
             raise ValueError("each offset must have length matching the labels ndim.")
     return _run(labels, data, feature_type, offsets, complex_features, block_shape, n_nodes,
-                num_workers, job_type, job_config)
+                num_workers, job_type, job_config, progress=progress)

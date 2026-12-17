@@ -55,6 +55,44 @@ small = bp.downsample(seg, 2)
 The downscaled shape is computed with `bioimage_py.util.downscale_shape` (ceil mode); under the hood
 `downsample` wraps the input in a `bioimage_py.wrapper.ResizedSource` and copies it block-wise.
 
+## Progress display
+
+Each block-wise operation and each runner call takes a `progress` argument:
+
+| `progress` | Behavior |
+|---|---|
+| `None` (default) or `True` | Show a progress bar. |
+| `False` | Show nothing. |
+| A `bioimage_py.Progress` object | Call the object. Show no bar. |
+
+The bar is a `napari.utils.progress` bar if napari is loaded and the caller is on the main thread.
+It then shows in the activity dock of the viewer. Otherwise the bar is a `tqdm` bar in the terminal.
+bioimage-py does not import napari.
+
+A `Progress` object has two methods. The runner calls them on the thread that called the operation.
+A multi-stage operation such as `segmentation.label` calls `start` once for each runner pass.
+The whole-array (direct) path of an operation reports nothing.
+
+```python
+import bioimage_py as bp
+
+
+class PrintProgress:
+    def start(self, total: int, name: str) -> None:
+        self.total, self.done = total, 0
+        print(f"{name}: {total} blocks")
+
+    def update(self, increment: int) -> None:
+        self.done += increment
+        print(f"{self.done} / {self.total}")
+
+
+labels = bp.segmentation.label(mask, block_shape=(256, 256), num_workers=4, progress=PrintProgress())
+```
+
+To update a GUI from an operation that runs in a worker thread, pass a `Progress` object that sends
+each call to the GUI thread. `bioimage_py.progress_bar` gives the same display selection for your own loops.
+
 ## Re-running failed blocks
 
 A distributed run that loses some blocks (a transient node failure, an out-of-memory kill, a slurm

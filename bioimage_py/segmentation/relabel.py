@@ -27,6 +27,7 @@ from typing import Callable, Dict, Mapping, Optional, Sequence, Tuple, Union
 import bioimage_cpp as bic
 import numpy as np
 
+from ..progress import ProgressLike
 from ..runner import get_runner
 from ..runner.config import RunnerConfig
 from ..sources import Source, SourceLike, SourceSpec, as_source, from_spec
@@ -157,6 +158,7 @@ def relabel(
     mask: Optional[SourceLike] = None,
     block_ids: Optional[Sequence[int]] = None,
     resume_from: Optional[str] = None,
+    progress: ProgressLike = None,
 ) -> SourceLike:
     """Apply a labeling (relabeling map) to a segmentation, block-wise.
 
@@ -192,6 +194,8 @@ def relabel(
             Mutually exclusive with ``block_ids``. (A numpy labeling array persisted by the failed
             run is preserved with that temp folder; after a successful resume it is best-effort left
             behind since the labeling is small.)
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         The output array: the provided ``output`` if given, else ``input`` itself when relabeling a
@@ -219,7 +223,7 @@ def relabel(
     # labeling), so the function/inputs passed here are placeholders that run() does not use.
     if resume_from is not None:
         runner.run(_resume_placeholder, [src], outputs=[out], resume_from=resume_from,
-                   name="relabel")
+                   name="relabel", progress=progress)
         return out_array
 
     direct = is_direct(job_type, num_workers, block_shape) and mask is None and block_ids is None
@@ -231,7 +235,7 @@ def relabel(
             out[full_roi(ndim)] = bic.utils.take_dict(mapping, src[full_roi(ndim)])
             return out_array
         runner.run(_make_relabel_block(mapping), [src], outputs=[out], block_shape=block_shape,
-                   mask=mask, num_workers=num_workers, block_ids=block_ids, name="relabel")
+                   mask=mask, num_workers=num_workers, block_ids=block_ids, name="relabel", progress=progress)
         return out_array
 
     # Dense 1D labeling array/source: applied with numpy.take.
@@ -262,7 +266,7 @@ def relabel(
 
     runner.run(_make_take_array_block(labeling_array, spec), [src], outputs=[out],
                block_shape=block_shape, mask=mask, num_workers=num_workers, block_ids=block_ids,
-               pre_cleanup=pre_cleanup, name="relabel")
+               pre_cleanup=pre_cleanup, name="relabel", progress=progress)
     return out_array
 
 
@@ -277,6 +281,7 @@ def relabel_consecutive(
     job_config: Optional[RunnerConfig] = None,
     num_workers: int = 1,
     mask: Optional[SourceLike] = None,
+    progress: ProgressLike = None,
 ) -> Tuple[SourceLike, int, Dict[int, int]]:
     """Relabel a segmentation to consecutive ids, block-wise.
 
@@ -304,6 +309,8 @@ def relabel_consecutive(
             backends).
         mask: Optional binary mask; values outside the mask are excluded from the computation and
             their output voxels are left unchanged.
+        progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
+            `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
     Returns:
         A ``(output, max_id, mapping)`` tuple: the relabeled output array (``input`` itself when
@@ -321,7 +328,7 @@ def relabel_consecutive(
         uniques = np.unique(src[full_roi(ndim)])
     else:
         uniques = unique(input, block_shape=block_shape, job_type=job_type, job_config=job_config,
-                         num_workers=num_workers, mask=mask)
+                         num_workers=num_workers, mask=mask, progress=progress)
 
     # In-process: build the old -> new mapping (consecutive ids from start_label).
     mapping: Dict[int, int] = {int(v): i for i, v in enumerate(uniques.tolist(), start_label)}
@@ -331,5 +338,5 @@ def relabel_consecutive(
 
     # Pass 2: apply the mapping (in place when output is omitted), reusing relabel's dict path.
     out = relabel(input, mapping, output, block_shape=block_shape, job_type=job_type,
-                  job_config=job_config, num_workers=num_workers, mask=mask)
+                  job_config=job_config, num_workers=num_workers, mask=mask, progress=progress)
     return out, max_id, mapping
