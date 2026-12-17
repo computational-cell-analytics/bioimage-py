@@ -20,7 +20,7 @@ dependencies = [
     "tqdm",
     "threadpoolctl",
     "tomli-w",
-    "bioimage-cpp>=0.5",
+    "bioimage-cpp>=0.10",
 ]
 
 [project.optional-dependencies]
