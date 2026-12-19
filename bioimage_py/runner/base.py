@@ -459,6 +459,12 @@ class Runner(ABC):
         ``block_shape`` is spatial-only, but an output may carry a leading channel axis (its
         ``chunks`` then have one extra leading entry); the block shape is aligned against the
         trailing (spatial) chunk axes, since the channel axis is fully written by every block.
+
+        An axis that a single block covers (block length >= axis length) is exempt as well:
+        every block spans all chunks along it, so two blocks can only share a chunk if they
+        share one along another axis, which the check of that axis rules out. This allows a
+        block shape that is larger than the output, e.g. a default block shape for a small
+        volume, with chunks that the container clipped to the axis.
         """
         for out in outputs:
             if out.shards is not None:
@@ -467,7 +473,10 @@ class Runner(ABC):
             if chunks is None or len(chunks) < len(block_shape):
                 continue
             spatial_chunks = tuple(chunks[-len(block_shape):])
-            for bs, ch in zip(block_shape, spatial_chunks):
+            spatial_shape = tuple(out.shape[-len(block_shape):])
+            for bs, ch, size in zip(block_shape, spatial_chunks, spatial_shape):
+                if bs >= size:
+                    continue
                 if bs % ch != 0:
                     raise ValueError(
                         f"Unsafe block shape for writing: {tuple(block_shape)} is not a multiple "
