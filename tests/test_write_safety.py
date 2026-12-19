@@ -92,6 +92,28 @@ def test_validate_write_safety_mixed_guards_unsharded(zarr_factory):
         Runner._validate_write_safety([sharded, plain], (24, 24))
 
 
+def test_validate_write_safety_exempts_an_axis_covered_by_one_block(zarr_factory):
+    # A block that covers an axis spans all chunks along it, so it needs no alignment there.
+    out = as_source(zarr_factory(shape=(12, 64), chunks=(5, 16), dtype="float32", fill=0.0))
+    Runner._validate_write_safety([out], (64, 16))  # no exception
+    Runner._validate_write_safety([out], (12, 32))  # no exception
+    # The other axes are still checked, and so is a block that is shorter than the axis.
+    with pytest.raises(ValueError, match="not a multiple"):
+        Runner._validate_write_safety([out], (64, 24))
+    with pytest.raises(ValueError, match="not a multiple"):
+        Runner._validate_write_safety([out], (8, 16))
+
+
+@pytest.mark.parametrize("job", ["local", "subprocess"])
+def test_copy_with_a_block_larger_than_an_axis(zarr_factory, rng, job):
+    # The first axis has 12 planes in chunks of 5; a block of 64 planes is no multiple of 5.
+    a = rng.random((12, 64, 64)).astype("float32")
+    z = zarr_factory(a, chunks=(5, 16, 16))
+    out = zarr_factory(shape=a.shape, chunks=(5, 16, 16), dtype="float32", fill=0.0)
+    bp.copy(z, out, block_shape=(64, 16, 32), num_workers=4, job_type=job)
+    np.testing.assert_array_equal(out[:], a)
+
+
 @pytest.mark.parametrize("job", ["local", "subprocess"])
 def test_imbalance_warning(zarr_factory, rng, job):
     # One shard covering the whole array -> a single shard-group -> fewer groups than workers,
