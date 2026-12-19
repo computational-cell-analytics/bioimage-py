@@ -68,11 +68,6 @@ OVERLAP_METRICS = ("geometric", "iou", "dice", "min", "max")
 #: The kinds of evidence `stitch_segmentation` can measure the correspondences on.
 EVIDENCE = ("halo", "interface")
 
-#: The default overlap metric per kind of evidence. ``"halo"``: the two predictions of the same voxels
-#: are compared, so a symmetric measure is appropriate. ``"interface"``: the objects are compared across
-#: a tile interface (different voxels), where an object that tapers towards the interface has a small
-#: cross-section on one side; normalizing by the smaller object (``"max"``) keeps such continuations.
-DEFAULT_OVERLAP_METRICS = {"halo": "geometric", "interface": "max"}
 
 # Column layout of the per-face correspondence rows returned by the overlap stages (all uint64): the two
 # ids, their overlap count, their sizes within the face, the face axis and the two tile ids the labels
@@ -589,19 +584,14 @@ def _check_tiling(shape: Tuple[int, ...], tile_shape: Sequence[int], tile_overla
     return tile_shape, tile_overlap
 
 
-def _resolve_metric(overlap_metric: Optional[str], evidence: str) -> str:
-    """Resolve the overlap metric: ``None`` selects the default for the kind of evidence."""
-    return DEFAULT_OVERLAP_METRICS[evidence] if overlap_metric is None else overlap_metric
-
-
-def _check_stitching_args(beta: float, overlap_metric: Optional[str], min_overlap: int,
+def _check_stitching_args(beta: float, overlap_metric: str, min_overlap: int,
                           competition_disaffinity: Optional[float], min_size: Optional[int],
                           with_background: bool) -> None:
     """Validate the stitching hyper-parameters shared by the public functions."""
     if not 0.0 < float(beta) < 1.0:
         raise ValueError(f"beta must be in the exclusive range (0, 1), got {beta}.")
-    if overlap_metric is not None and overlap_metric not in OVERLAP_METRICS:
-        raise ValueError(f"overlap_metric must be None or one of {OVERLAP_METRICS}, got {overlap_metric!r}.")
+    if overlap_metric not in OVERLAP_METRICS:
+        raise ValueError(f"overlap_metric must be one of {OVERLAP_METRICS}, got {overlap_metric!r}.")
     if int(min_overlap) < 1:
         raise ValueError(f"min_overlap must be at least 1, got {min_overlap}.")
     if competition_disaffinity is not None and not 0.0 < float(competition_disaffinity) < 1.0:
@@ -1014,7 +1004,7 @@ def stitch_block_segmentations(
     *,
     beta: float = 0.5,
     with_background: bool = True,
-    overlap_metric: Optional[str] = None,
+    overlap_metric: str = "max",
     min_overlap: int = 1,
     competition_disaffinity: Optional[float] = None,
     min_size: Optional[int] = None,
@@ -1061,11 +1051,13 @@ def stitch_block_segmentations(
             shared region, with ``c`` the overlap count and ``|A|``, ``|B|`` the two object sizes there:
             ``"geometric"`` (``c / sqrt(|A| |B|)``, balanced), ``"iou"`` (``c / (|A| + |B| - c)``),
             ``"dice"`` (``2c / (|A| + |B|)``), ``"min"`` (``min(c/|A|, c/|B|)``) or ``"max"``
-            (``c / min(|A|, |B|)``, the overlap coefficient: lenient towards fragments contained in a
-            larger prediction). ``None`` selects the default for the kind of evidence (see
-            `DEFAULT_OVERLAP_METRICS`): ``"geometric"`` here, where two predictions of the *same* voxels
-            are compared, and ``"max"`` where objects are compared across a tile interface
-            (`stitch_tiled_segmentation`, `stitch_segmentation` with ``evidence="interface"``).
+            (``c / min(|A|, |B|)``, the overlap coefficient, the default). ``"max"`` merges an object
+            with a larger one that contains it. That is the common case at a tile seam: a tile sees
+            only the part of an object inside its halo, which may be a fragment of what the
+            neighbouring tile sees as one object, and an object that tapers towards a tile interface
+            has a small cross-section on one side. The symmetric metrics leave such fragments
+            separate; prefer them (or raise ``min_overlap``) if small objects contained in a
+            neighbouring tile's larger object should stay separate.
         min_overlap: Correspondences with fewer overlapping voxels are ignored (absolute support).
         competition_disaffinity: The soft repulsion between two objects of one tile that both match the
             same object of the neighbouring tile (a one-to-many correspondence), as a disaffinity in
@@ -1075,6 +1067,8 @@ def stitch_block_segmentations(
             the *weaker* match's merge probability exceeds it (several agreeing neighbours add up):
             with ``0.8`` one neighbouring tile cannot override a tile-local split of a cleanly halved
             object (each half has ``p ~ 0.71`` under the geometric mean), two agreeing neighbours can.
+            It acts mainly together with a symmetric ``overlap_metric``: under ``"max"`` a fully
+            contained competitor has ``p = 1`` and always merges.
             It is off by default because a one-to-many correspondence is more often one object that a
             tile over-split than two objects that a tile merged: on ground-truth-annotated tile faces
             of a large watershed segmentation, ``0.8`` rejected many more true continuations than it
@@ -1105,7 +1099,6 @@ def stitch_block_segmentations(
     shape = tuple(int(s) for s in shape)
     tile_shape, tile_overlap = _check_tiling(shape, tile_shape, tile_overlap)
     _check_stitching_args(beta, overlap_metric, min_overlap, competition_disaffinity, min_size, with_background)
-    overlap_metric = _resolve_metric(overlap_metric, "halo")
 
     store = as_source(block_store)
     expected_shape = _store_shape(shape, tile_shape, tile_overlap)
@@ -1144,7 +1137,7 @@ def stitch_segmentation(
     shape: Optional[Sequence[int]] = None,
     with_background: bool = True,
     evidence: str = "halo",
-    overlap_metric: Optional[str] = None,
+    overlap_metric: str = "max",
     min_overlap: int = 1,
     competition_disaffinity: Optional[float] = None,
     min_size: Optional[int] = None,
@@ -1205,9 +1198,9 @@ def stitch_segmentation(
             overlap of the two predictions of the shared halo region) or ``"interface"`` (the contact
             of the tile cores across the tile interfaces, without a block store). See above.
         overlap_metric: How the merge probability of two objects is computed from their overlap; one of
-            ``"geometric"``, ``"iou"``, ``"dice"``, ``"min"`` or ``"max"``. ``None`` selects
-            ``"geometric"`` for ``evidence="halo"`` and ``"max"`` for ``evidence="interface"``. See
-            `stitch_block_segmentations` for the definitions.
+            ``"geometric"``, ``"iou"``, ``"dice"``, ``"min"`` or ``"max"`` (the default: the overlap
+            relative to the smaller of the two objects). See `stitch_block_segmentations` for the
+            definitions.
         min_overlap: Correspondences with fewer overlapping voxels are ignored (absolute support).
         competition_disaffinity: The soft repulsion between two objects of one tile that both match the
             same object of the neighbouring tile, as a disaffinity in ``(0, 1)``, or ``None`` (the
@@ -1245,7 +1238,6 @@ def stitch_segmentation(
     tile_shape, tile_overlap = _check_tiling(shape, tile_shape, tile_overlap,
                                              warn_zero_overlap=evidence == "halo")
     _check_stitching_args(beta, overlap_metric, min_overlap, competition_disaffinity, min_size, with_background)
-    overlap_metric = _resolve_metric(overlap_metric, evidence)
 
     out_array = _prepare_output(output, shape, job_type)
     out = _check_output(out_array, shape)
@@ -1301,7 +1293,7 @@ def stitch_tiled_segmentation(
     overlap: int = 1,
     with_background: bool = True,
     beta: float = 0.5,
-    overlap_metric: Optional[str] = None,
+    overlap_metric: str = "max",
     min_overlap: int = 1,
     competition_disaffinity: Optional[float] = None,
     min_size: Optional[int] = None,
@@ -1333,7 +1325,7 @@ def stitch_tiled_segmentation(
             ``< 0.5`` towards under-segmentation. Must be in the exclusive range ``(0, 1)``.
         overlap_metric: How the merge probability of two touching objects is computed from their overlap
             in the interface slabs; one of ``"geometric"``, ``"iou"``, ``"dice"``, ``"min"`` or
-            ``"max"``. ``None`` selects ``"max"`` (the contact relative to the smaller of the two
+            ``"max"``. The default is ``"max"`` (the contact relative to the smaller of the two
             cross-sections): a real continuation has almost all of its smaller cross-section in
             contact, also when the object tapers towards the interface, while the strip left by two
             misaligned boundaries covers only a few percent of either object. See
@@ -1372,7 +1364,6 @@ def stitch_tiled_segmentation(
     if int(overlap) < 1:
         raise ValueError(f"overlap must be at least 1, got {overlap}.")
     _check_stitching_args(beta, overlap_metric, min_overlap, competition_disaffinity, min_size, with_background)
-    overlap_metric = _resolve_metric(overlap_metric, "interface")
     out_array = _prepare_output(output, shape, job_type)
 
     # The graph nodes are all ids of the segmentation (a block-wise reduction, no whole-volume pass);

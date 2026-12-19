@@ -253,12 +253,13 @@ def test_one_to_many_is_side_independent():
     for segmenter, whole_point, half_points in cases:
         # With competition one neighbouring tile cannot override the tile-local split, the whole
         # object joins exactly one of the halves (the other one stays a separate object).
-        stitched = _stitch(segmenter, competition_disaffinity=0.8)
+        # (Under the geometric mean each half has p ~ 0.71; under "max" a contained half has p = 1.)
+        stitched = _stitch(segmenter, overlap_metric="geometric", competition_disaffinity=0.8)
         assert _n_objects(stitched) == 2
         assert sum(stitched[whole_point] == stitched[p] for p in half_points) == 1
         # Without competition (the default) the correspondences merge transitively.
         assert _n_objects(_stitch(segmenter)) == 1
-        assert _n_objects(_stitch(segmenter, competition_disaffinity=None)) == 1
+        assert _n_objects(_stitch(segmenter, overlap_metric="geometric")) == 1
 
 
 def test_two_agreeing_neighbours_override_split():
@@ -268,23 +269,24 @@ def test_two_agreeing_neighbours_override_split():
     split = _paint(shape, [(1, (slice(24, 72), slice(8, 24), slice(8, 16))),
                            (2, (slice(24, 72), slice(8, 24), slice(16, 24)))])
     stitched = _stitch(_LookupSegmenter(shape, tile_shape, halo, {0: whole, 1: split, 2: whole}),
-                       competition_disaffinity=0.8)
+                       overlap_metric="geometric", competition_disaffinity=0.8)
     assert _n_objects(stitched) == 1
     # With a single agreeing neighbour the split is kept (the whole object joins one half).
     stitched = _stitch(_LookupSegmenter((64, 32, 32), tile_shape, halo, {0: whole[:64], 1: split[:64]}),
-                       competition_disaffinity=0.8)
+                       overlap_metric="geometric", competition_disaffinity=0.8)
     assert _n_objects(stitched) == 2
 
 
 def test_tiny_fragment_needs_support():
     # A one-voxel fragment (id 2) in tile 0's core is fully contained in tile 1's prediction of the
-    # object: the containment-based "max" metric merges it, unless it lacks absolute support.
+    # object: the containment-based "max" metric (the default) merges it, unless it lacks absolute
+    # support; the symmetric metrics keep it separate.
     tile0 = _paint(_SHAPE2, [(1, (slice(20, 40), slice(20, 40))), (2, (slice(31, 32), slice(45, 46)))])
     tile1 = _paint(_SHAPE2, [(1, (slice(24, 50), slice(20, 50)))])
     segmenter = _LookupSegmenter(_SHAPE2, _TILE2, _HALO2, {0: tile0, 1: tile1})
-    assert _n_objects(_stitch(segmenter)) == 2  # geometric mean: the fragment stays separate
-    assert _n_objects(_stitch(segmenter, overlap_metric="max")) == 1
-    assert _n_objects(_stitch(segmenter, overlap_metric="max", min_overlap=2)) == 2
+    assert _n_objects(_stitch(segmenter)) == 1
+    assert _n_objects(_stitch(segmenter, min_overlap=2)) == 2
+    assert _n_objects(_stitch(segmenter, overlap_metric="geometric")) == 2
 
 
 def test_accidental_seam_overlap_stays_cut():
@@ -511,18 +513,27 @@ def test_stitch_tiled_segmentation_no_background():
 
 def test_stitch_tiled_segmentation_default_metric_keeps_tapering_object():
     # The object is 20 pixels wide in tile 0's interface row and tapers to 4 pixels in tile 1's: the
-    # contact covers all of the smaller cross-section ("max", the default for interface evidence), but
-    # only 4 / sqrt(20 * 4) ~ 0.45 of the geometric mean.
+    # contact covers all of the smaller cross-section ("max", the default), but only
+    # 4 / sqrt(20 * 4) ~ 0.45 of the geometric mean.
     tiled = _paint(_SHAPE2, [(1, (slice(10, 32), slice(20, 40))), (2, (slice(32, 50), slice(28, 32)))],
                    dtype="uint64")
     assert _n_objects(bp.segmentation.stitch_tiled_segmentation(tiled, _TILE2)) == 1
     assert _n_objects(bp.segmentation.stitch_tiled_segmentation(tiled, _TILE2, overlap_metric="geometric")) == 2
 
 
-def test_default_overlap_metric_depends_on_evidence():
-    assert stitching._resolve_metric(None, "halo") == "geometric"
-    assert stitching._resolve_metric(None, "interface") == "max"
-    assert stitching._resolve_metric("iou", "interface") == "iou"
+def test_halo_default_metric_merges_tile_fragments():
+    # An object that leaves and re-enters tile 0's haloed region is two fragments for tile 0 (they are
+    # connected only outside its halo) and one object for tile 1. Both fragments are contained in tile
+    # 1's object, so the default ("max") merges them; the geometric mean keeps the small one separate.
+    u_shape = [(1, (slice(20, 60), slice(10, 14))), (1, (slice(20, 60), slice(40, 60))),
+               (1, (slice(56, 60), slice(10, 60)))]
+    tile1 = _paint(_SHAPE2, u_shape)
+    tile0 = _paint(_SHAPE2, [(1, (slice(20, 40), slice(10, 14))), (2, (slice(20, 40), slice(40, 60)))])
+    segmenter = _LookupSegmenter(_SHAPE2, _TILE2, _HALO2, {0: tile0, 1: tile1})
+    stitched = _stitch(segmenter)
+    assert _n_objects(stitched) == 1
+    assert np.array_equal(stitched != 0, tile1 != 0)
+    assert _n_objects(_stitch(segmenter, overlap_metric="geometric")) == 2
 
 
 # --- the in-process solve ---

@@ -71,8 +71,8 @@ The package lives in `bioimage_py/`:
   contributes to a tile core, one edge per object pair overlapping in a shared halo face (or touching
   across a tile interface, for the tiled variant), regardless of whether the written cores touch. Edge
   merge probabilities come from an `overlap_metric` (`geometric` / `iou` / `dice` / `min` / `max`; the
-  default depends on the evidence: `geometric` for halo overlap, where both tiles predict the same
-  voxels, `max` — overlap relative to the smaller object — for interface contact) gated by
+  default is `max`, the overlap relative to the smaller object, which keeps objects that taper towards
+  a tile interface and fragments that a tile sees of a larger object) gated by
   `min_overlap`; competing same-tile objects that both match one neighbour object can get a soft
   repulsive edge (`competition_disaffinity`, off by default: on ground-truth-annotated tile faces it
   rejected more true continuations than it prevented false merges). The per-voxel phases (tile

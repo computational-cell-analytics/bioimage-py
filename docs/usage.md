@@ -397,8 +397,8 @@ stitch_segmentation(raw, segment, tile_shape=(64, 256, 256), tile_overlap=(8, 64
 ```
 
 - `overlap_metric` turns the overlap of two objects into a merge probability, and `beta` is the
-  threshold on it. The default metric depends on the evidence: `"geometric"` for `"halo"`, `"max"`
-  (overlap relative to the smaller object) for `"interface"` and for `stitch_tiled_segmentation`.
+  threshold on it. The default metric is `"max"`, the overlap relative to the smaller of the two
+  objects; `"geometric"`, `"iou"`, `"dice"` and `"min"` are stricter towards fragments.
 - `min_size` removes stitched objects below a voxel count in the same final write.
 - `competition_disaffinity` (off by default) adds a soft repulsion between two objects of one tile that
   both match the same object of the neighbouring tile.
