@@ -90,7 +90,10 @@ The package lives in `bioimage_py/`:
   tile cores are written, objects are compared by their contact across the tile interfaces, and one
   in-place `stitch-write` pass applies `labeling[local + offset[tile]]` (a private kernel — the one
   stitching write that does not go through `relabel`, because of the per-tile offset). `min_size`
-  removes small stitched objects in the same final write. The overlap rows can be kept as a Parquet
+  removes small stitched objects in the same final write. `complete_from_halo` (halo evidence only,
+  off by default) adds a `stitch-complete` pass that fills the background of each tile core from the
+  halo predictions of the other tiles, for stitched objects that do not occur in that core (objects
+  that a tile missed). The overlap rows can be kept as a Parquet
   `TableDataset` (`overlap_table`; always used, as a temp table, for distributed runs) and a complete
   table is reused to re-solve with other parameters. See "Segmentation stitching" in DESIGN_DOC.md.
 - `evaluation/` — segmentation-comparison metrics built on a parallel contingency table. `contingency_table`
