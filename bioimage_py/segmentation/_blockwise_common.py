@@ -113,17 +113,49 @@ def _remap_edges_sum_costs(uv_ids: np.ndarray, new_labels: np.ndarray,
     return new_uv_ids, new_costs
 
 
-def find_inner_lifted_edges(lifted_uv_ids: np.ndarray, node_list: np.ndarray) -> np.ndarray:
-    """Return the indices of the lifted edges with **both** endpoints in ``node_list``."""
-    lifted_uv_ids = np.asarray(lifted_uv_ids)
-    if lifted_uv_ids.size == 0:
-        return np.zeros(0, dtype="int64")
-    lifted_indices = np.arange(len(lifted_uv_ids))
-    inner_us = np.isin(lifted_uv_ids[:, 0], node_list)
-    inner_indices = lifted_indices[inner_us]
-    inner_uvs = lifted_uv_ids[inner_us]
-    inner_vs = np.isin(inner_uvs[:, 1], node_list)
-    return inner_indices[inner_vs]
+LiftedEdgeIndex = Tuple[Optional[np.ndarray], np.ndarray]
+
+
+def build_lifted_edge_index(lifted_uv_ids: np.ndarray, n_nodes: int) -> LiftedEdgeIndex:
+    """Index the lifted edges by their first endpoint, for :func:`find_inner_lifted_edges`.
+
+    Returns ``(order, offsets)``. ``offsets[n]:offsets[n + 1]`` is the range of the lifted edges with the
+    first endpoint ``n``, in the edge order given by ``order``. ``order`` is ``None`` if the lifted edges
+    are already sorted by their first endpoint. Then the ranges index ``lifted_uv_ids`` directly.
+
+    One endpoint is sufficient: an edge with both endpoints in a node set is found from its first
+    endpoint.
+    """
+    first = np.asarray(lifted_uv_ids)[:, 0]
+    is_sorted = bool(np.all(first[1:] >= first[:-1]))
+    order = None if is_sorted else np.argsort(first)
+    counts = np.bincount(first.astype("int64"), minlength=int(n_nodes))
+    offsets = np.zeros(counts.size + 1, dtype="int64")
+    np.cumsum(counts, out=offsets[1:])
+    return order, offsets
+
+
+def find_inner_lifted_edges(lifted_uv_ids: np.ndarray, node_list: np.ndarray,
+                            index: LiftedEdgeIndex) -> np.ndarray:
+    """Return the indices of the lifted edges with **both** endpoints in ``node_list``, in ascending order.
+
+    ``node_list`` must be sorted and unique. ``index`` is the result of :func:`build_lifted_edge_index`
+    for ``lifted_uv_ids``. The cost depends on the number of lifted edges of the nodes in ``node_list``,
+    not on the total number of lifted edges.
+    """
+    order, offsets = index
+    nodes = np.asarray(node_list).astype("int64")
+    starts = offsets[nodes]
+    counts = offsets[nodes + 1] - starts
+    # Concatenate the ranges [start, start + count) of all nodes without a Python loop.
+    range_shifts = np.repeat(starts - (np.cumsum(counts) - counts), counts)
+    candidates = np.arange(range_shifts.size, dtype="int64") + range_shifts
+    if order is not None:
+        candidates = order[candidates]
+    inner = candidates[np.isin(lifted_uv_ids[candidates, 1], node_list)]
+    if order is not None:
+        inner.sort()
+    return inner
 
 
 def build_graph(n_nodes: int, uv_ids: np.ndarray) -> "bic.graph.UndirectedGraph":
@@ -283,8 +315,8 @@ def _make_solve_block(graph_handle, n_nodes: int, costs_handle, labels_handle,
 
     ``inputs[0]`` is the segmentation (it defines the blocking domain). The graph, costs, composed
     labels and (optional) lifted arrays are captured as handles and materialized + cached once per
-    worker process. The block returns its cut edge ids (inner edges cut by the local solve, plus all
-    block-boundary edges) through the return-value channel.
+    worker process, together with the lifted edge index. The block returns its cut edge ids (inner
+    edges cut by the local solve, plus all block-boundary edges) through the return-value channel.
     """
     cache: Dict[str, object] = {}
 
@@ -334,7 +366,11 @@ def _make_solve_block(graph_handle, n_nodes: int, costs_handle, labels_handle,
         else:
             luv_handle, lcosts_handle = lifted_handles
             lifted_uv = _cached("luv", luv_handle)
-            inner_lifted = find_inner_lifted_edges(lifted_uv, node_ids)
+            lifted_index = cache.get("lifted_index")
+            if lifted_index is None:
+                lifted_index = build_lifted_edge_index(lifted_uv, int(n_nodes))
+                cache["lifted_index"] = lifted_index
+            inner_lifted = find_inner_lifted_edges(lifted_uv, node_ids, lifted_index)
             if inner_lifted.size:
                 sub_lifted_uvs = bic.utils.take_dict(
                     mapping, np.ascontiguousarray(lifted_uv[inner_lifted], dtype="uint64"),
