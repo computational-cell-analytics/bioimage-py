@@ -226,16 +226,15 @@ def multicut_decomposition(
     """Solve the multicut problem with the decomposition solver.
 
     The graph is split into its connected components after removing strongly repulsive edges, each
-    component is solved independently with ``internal_solver``, and the solutions are combined.
-    (Whether the components are solved in parallel depends on the installed ``bioimage_cpp``; its
-    ``MulticutDecomposer`` ignored ``n_threads`` up to version 0.6.) Introduced in "Break and Conquer:
-    Efficient Correlation Clustering for Image Segmentation"
+    component is solved independently (in parallel, with ``n_threads`` threads) with
+    ``internal_solver``, and the solutions are combined. Introduced in "Break and Conquer: Efficient
+    Correlation Clustering for Image Segmentation"
     (https://link.springer.com/chapter/10.1007/978-3-642-39140-8_9).
 
     Args:
         graph: The graph (or region adjacency graph) of the multicut problem.
         costs: The edge costs of the multicut problem.
-        n_threads: The number of threads requested for solving the sub-problems.
+        n_threads: The number of threads used to solve the sub-problems in parallel.
         internal_solver: The name of the solver used for the sub-problems; one of
             ``"kernighan-lin"``, ``"greedy-additive"`` or ``"greedy-fixation"``.
 

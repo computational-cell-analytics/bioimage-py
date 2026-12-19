@@ -70,15 +70,20 @@ The package lives in `bioimage_py/`:
   multicut over a compact *instance-correspondence graph*: one node per tile-local object that
   contributes to a tile core, one edge per object pair overlapping in a shared halo face (or touching
   across a tile interface, for the tiled variant), regardless of whether the written cores touch. Edge
-  merge probabilities come from a symmetric `overlap_metric` (default geometric mean; `iou` / `dice` /
-  `min` / `max`) gated by `min_overlap`; competing same-tile objects that both match one neighbour
-  object get a soft repulsive edge (`competition_disaffinity`, default 0.8). The per-voxel phases (tile
+  merge probabilities come from an `overlap_metric` (`geometric` / `iou` / `dice` / `min` / `max`; the
+  default depends on the evidence: `geometric` for halo overlap, where both tiles predict the same
+  voxels, `max` — overlap relative to the smaller object — for interface contact) gated by
+  `min_overlap`; competing same-tile objects that both match one neighbour object can get a soft
+  repulsive edge (`competition_disaffinity`, off by default: on ground-truth-annotated tile faces it
+  rejected more true continuations than it prevented false merges). The per-voxel phases (tile
   segmentation into a per-tile *block store*, core assembly, halo-overlap counting, the final write via
   `relabel`) run through the runner; only the O(#objects) graph is built and solved in-process
-  (`_solve_correspondence_graph` is the seam for the block-wise multicut package). `stitch_segmentation`
+  (`_solve_correspondence_graph`: connected components over the attractive edges, the conflict
+  components solved in parallel with `multicut_decomposition`; it is the seam for the block-wise
+  multicut package). `stitch_segmentation`
   = fill the block store + `stitch_block_segmentations` (the public two-phase entry point for externally
   produced haloed tile segmentations, e.g. micro-sam's persistent GPU workers); the temporary store is
-  removed on success and preserved on failure. See "Segmentation stitching" in DESIGN_DOC.md.
+  removed on success and preserved on any failure (its path is attached to the exception as a note). See "Segmentation stitching" in DESIGN_DOC.md.
 - `evaluation/` — segmentation-comparison metrics built on a parallel contingency table. `contingency_table`
   returns the `ContingencyTable` dataclass primitive (sparse overlap counts via
   `bioimage_cpp.utils.segmentation_overlap`, additive across blocks with no halo; has a `drop_ignore`

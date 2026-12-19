@@ -20,7 +20,7 @@ Compared to elf's stitcher, correspondences are used directly as graph edges (tw
 in the halo are merged even if their written cores do not touch at the tile boundary), the overlap
 confidence is symmetric (``overlap_metric``) and support-aware (``min_overlap``), and *competing*
 correspondences -- two objects of one tile that both match the same object of the neighbouring tile
--- are represented by soft repulsive edges (``competition_disaffinity``).
+-- can be represented by soft repulsive edges (``competition_disaffinity``, off by default).
 
 The per-voxel phases (tile segmentation, core assembly, overlap counting, the final relabeling) run
 through the `bioimage_py` runner and scale across the ``local`` / ``subprocess`` / ``slurm`` backends.
@@ -40,12 +40,12 @@ import bioimage_cpp as bic
 import numpy as np
 
 from ..progress import ProgressLike
-from ..runner import RunnerError, get_runner
+from ..runner import get_runner
 from ..runner.config import RunnerConfig
 from ..sources import Source, SourceLike, as_source, capture_source, resolve_source
 from ..stats.unique import unique
 from ..util import BlockDescriptor, ComputeFn, full_roi, get_blocking, is_inmemory_numpy, to_roi
-from .multicut import compute_edge_costs, multicut_kernighan_lin
+from .multicut import compute_edge_costs, multicut_decomposition
 from .relabel import relabel
 
 __all__ = ["block_store_shape", "stitch_block_segmentations", "stitch_segmentation",
@@ -53,6 +53,12 @@ __all__ = ["block_store_shape", "stitch_block_segmentations", "stitch_segmentati
 
 #: The supported overlap metrics (see the ``overlap_metric`` argument of `stitch_segmentation`).
 OVERLAP_METRICS = ("geometric", "iou", "dice", "min", "max")
+
+#: The default overlap metric per kind of evidence. ``"halo"``: the two predictions of the same voxels
+#: are compared, so a symmetric measure is appropriate. ``"interface"``: the objects are compared across
+#: a tile interface (different voxels), where an object that tapers towards the interface has a small
+#: cross-section on one side; normalizing by the smaller object (``"max"``) keeps such continuations.
+DEFAULT_OVERLAP_METRICS = {"halo": "geometric", "interface": "max"}
 
 # Column layout of the per-face correspondence rows returned by the overlap stages (all uint64):
 # the two (offset) ids, their overlap count, their sizes within the face, the face axis and the two
@@ -310,13 +316,18 @@ def _check_tiling(shape: Tuple[int, ...], tile_shape: Sequence[int],
     return tile_shape, tile_overlap
 
 
-def _check_stitching_args(beta: float, overlap_metric: str, min_overlap: int,
+def _resolve_metric(overlap_metric: Optional[str], evidence: str) -> str:
+    """Resolve the overlap metric: ``None`` selects the default for the kind of evidence."""
+    return DEFAULT_OVERLAP_METRICS[evidence] if overlap_metric is None else overlap_metric
+
+
+def _check_stitching_args(beta: float, overlap_metric: Optional[str], min_overlap: int,
                           competition_disaffinity: Optional[float]) -> None:
     """Validate the stitching hyper-parameters shared by the public functions."""
     if not 0.0 < float(beta) < 1.0:
         raise ValueError(f"beta must be in the exclusive range (0, 1), got {beta}.")
-    if overlap_metric not in OVERLAP_METRICS:
-        raise ValueError(f"overlap_metric must be one of {OVERLAP_METRICS}, got {overlap_metric!r}.")
+    if overlap_metric is not None and overlap_metric not in OVERLAP_METRICS:
+        raise ValueError(f"overlap_metric must be None or one of {OVERLAP_METRICS}, got {overlap_metric!r}.")
     if int(min_overlap) < 1:
         raise ValueError(f"min_overlap must be at least 1, got {min_overlap}.")
     if competition_disaffinity is not None and not 0.0 < float(competition_disaffinity) < 1.0:
@@ -494,11 +505,13 @@ def _build_correspondence_graph(rows: np.ndarray, node_ids: np.ndarray, overlap_
     return uv, costs
 
 
-def _solve_correspondence_graph(n_nodes: int, uv: np.ndarray, costs: np.ndarray) -> np.ndarray:
+def _solve_correspondence_graph(n_nodes: int, uv: np.ndarray, costs: np.ndarray,
+                                n_threads: int = 1) -> np.ndarray:
     """Solve the multicut on the correspondence graph; returns dense ``uint64`` node labels.
 
     This is the seam for a distributed solve: everything before it produces ``(uv, costs)``, everything
-    after it only consumes the node labeling.
+    after it only consumes the node labeling. ``n_threads`` is the number of threads used to solve the
+    independent sub-problems.
     """
     if n_nodes == 0:
         return np.zeros((0,), dtype="uint64")
@@ -510,7 +523,9 @@ def _solve_correspondence_graph(n_nodes: int, uv: np.ndarray, costs: np.ndarray)
     # Components held together by attractive edges only are merged as a whole: cutting any of their
     # edges only adds cost. (A zero-cost edge inside such a component is a tie; it is merged.) Only the
     # components containing a non-attractive edge between two of their own nodes need a solver; a
-    # repulsive edge between two different components is cut for free and needs no decision.
+    # repulsive edge between two different components is cut for free and needs no decision. These
+    # conflict components are independent sub-problems, which the decomposition solver solves in
+    # parallel (it splits the sub-graph at its repulsive edges and solves each part on its own).
     attractive = costs > 0
     components = np.asarray(bic.graph.connected_components(graph, edge_mask=attractive), dtype="uint64")
     internal = components[uv[:, 0]] == components[uv[:, 1]]
@@ -525,7 +540,8 @@ def _solve_correspondence_graph(n_nodes: int, uv: np.ndarray, costs: np.ndarray)
     # The node compaction is monotone, so the edges stay canonical (u < v) and lexicographically sorted.
     sub_uv = np.searchsorted(sub_nodes, uv[edge_mask]).astype("uint64")
     sub_graph = bic.graph.UndirectedGraph.from_unique_edges(len(sub_nodes), np.ascontiguousarray(sub_uv))
-    sub_labels = np.asarray(multicut_kernighan_lin(sub_graph, costs[edge_mask]), dtype="uint64")
+    sub_labels = np.asarray(multicut_decomposition(sub_graph, costs[edge_mask], n_threads=max(1, int(n_threads))),
+                            dtype="uint64")
 
     labels = components.copy()
     labels[sub_nodes] = np.uint64(int(components.max()) + 1) + sub_labels
@@ -549,7 +565,7 @@ def _stitch_nodes(input_: SourceLike, out_array: SourceLike, tile_shape: Tuple[i
     """Graph + solve in-process, then write the node labeling from ``input_`` into ``out_array`` via `relabel`."""
     uv, costs = _build_correspondence_graph(rows, node_ids, overlap_metric, int(min_overlap), float(beta),
                                             competition_disaffinity)
-    node_labels = _solve_correspondence_graph(len(node_ids), uv, costs)
+    node_labels = _solve_correspondence_graph(len(node_ids), uv, costs, n_threads=num_workers)
     mapping = _final_mapping(node_ids, node_labels, with_background)
     relabel(input_, mapping, output=out_array, block_shape=tile_shape, job_type=job_type, job_config=job_config,
             num_workers=num_workers, progress=progress)
@@ -629,9 +645,9 @@ def stitch_block_segmentations(
     *,
     beta: float = 0.5,
     with_background: bool = True,
-    overlap_metric: str = "geometric",
+    overlap_metric: Optional[str] = None,
     min_overlap: int = 1,
-    competition_disaffinity: Optional[float] = 0.8,
+    competition_disaffinity: Optional[float] = None,
     num_workers: int = 1,
     job_type: str = "local",
     job_config: Optional[RunnerConfig] = None,
@@ -667,19 +683,26 @@ def stitch_block_segmentations(
             stitched. Without background every id is an object, including ``0``.
         overlap_metric: How the merge probability of two objects is computed from their overlap in the
             shared region, with ``c`` the overlap count and ``|A|``, ``|B|`` the two object sizes there:
-            ``"geometric"`` (``c / sqrt(|A| |B|)``, the balanced default), ``"iou"``
-            (``c / (|A| + |B| - c)``), ``"dice"`` (``2c / (|A| + |B|)``), ``"min"`` (``min(c/|A|, c/|B|)``)
-            or ``"max"`` (``c / min(|A|, |B|)``, the overlap coefficient: lenient towards fragments
-            contained in a larger prediction).
+            ``"geometric"`` (``c / sqrt(|A| |B|)``, balanced), ``"iou"`` (``c / (|A| + |B| - c)``),
+            ``"dice"`` (``2c / (|A| + |B|)``), ``"min"`` (``min(c/|A|, c/|B|)``) or ``"max"``
+            (``c / min(|A|, |B|)``, the overlap coefficient: lenient towards fragments contained in a
+            larger prediction). ``None`` selects the default for the kind of evidence (see
+            `DEFAULT_OVERLAP_METRICS`): ``"geometric"`` here, where two predictions of the *same* voxels
+            are compared, and ``"max"`` where objects are compared across a tile interface
+            (`stitch_tiled_segmentation`).
         min_overlap: Correspondences with fewer overlapping voxels are ignored (absolute support).
         competition_disaffinity: The soft repulsion between two objects of one tile that both match the
             same object of the neighbouring tile (a one-to-many correspondence), as a disaffinity in
-            the exclusive range ``(0, 1)``, or ``None`` to disable it. Merging both competitors with their
-            common match beats keeping only the stronger one iff the *weaker* match's merge probability
-            exceeds this value (several agreeing neighbours add up); with the default ``0.8`` one
-            neighbouring tile cannot override a tile-local split of a cleanly halved object (each half
-            has ``p ~ 0.71`` under the geometric mean), two agreeing neighbours can. ``None`` merges
-            transitively whenever the correspondences themselves are attractive.
+            the exclusive range ``(0, 1)``, or ``None`` (the default) to disable it, in which case
+            correspondences merge transitively whenever they are attractive themselves. With a value,
+            merging both competitors with their common match beats keeping only the stronger one iff
+            the *weaker* match's merge probability exceeds it (several agreeing neighbours add up):
+            with ``0.8`` one neighbouring tile cannot override a tile-local split of a cleanly halved
+            object (each half has ``p ~ 0.71`` under the geometric mean), two agreeing neighbours can.
+            It is off by default because a one-to-many correspondence is more often one object that a
+            tile over-split than two objects that a tile merged: on ground-truth-annotated tile faces
+            of a large watershed segmentation, ``0.8`` rejected many more true continuations than it
+            prevented false merges.
         num_workers: Number of parallel workers (threads for ``local``, tasks for distributed backends)
             for the block-wise phases.
         job_type: Execution backend: one of ``"local"``, ``"subprocess"`` or ``"slurm"``.
@@ -696,6 +719,7 @@ def stitch_block_segmentations(
     shape = tuple(int(s) for s in shape)
     tile_shape, tile_overlap = _check_tiling(shape, tile_shape, tile_overlap)
     _check_stitching_args(beta, overlap_metric, min_overlap, competition_disaffinity)
+    overlap_metric = _resolve_metric(overlap_metric, "halo")
 
     store = as_source(block_store)
     expected_shape = block_store_shape(shape, tile_shape, tile_overlap)
@@ -726,9 +750,9 @@ def stitch_segmentation(
     beta: float = 0.5,
     shape: Optional[Sequence[int]] = None,
     with_background: bool = True,
-    overlap_metric: str = "geometric",
+    overlap_metric: Optional[str] = None,
     min_overlap: int = 1,
-    competition_disaffinity: Optional[float] = 0.8,
+    competition_disaffinity: Optional[float] = None,
     num_workers: int = 1,
     job_type: str = "local",
     job_config: Optional[RunnerConfig] = None,
@@ -770,12 +794,12 @@ def stitch_segmentation(
         with_background: Whether the problem has a background label (hard-coded ``0``) that is never
             stitched. Without background every id is an object, including ``0``.
         overlap_metric: How the merge probability of two objects is computed from their overlap in the
-            shared halo region; one of ``"geometric"`` (default), ``"iou"``, ``"dice"``, ``"min"`` or
-            ``"max"``. See `stitch_block_segmentations` for the definitions.
+            shared halo region; one of ``"geometric"``, ``"iou"``, ``"dice"``, ``"min"`` or ``"max"``.
+            ``None`` selects ``"geometric"``. See `stitch_block_segmentations` for the definitions.
         min_overlap: Correspondences with fewer overlapping voxels are ignored (absolute support).
         competition_disaffinity: The soft repulsion between two objects of one tile that both match the
-            same object of the neighbouring tile, as a disaffinity in ``(0, 1)``, or ``None`` to disable
-            it. See `stitch_block_segmentations` for the semantics of the default ``0.8``.
+            same object of the neighbouring tile, as a disaffinity in ``(0, 1)``, or ``None`` (the
+            default) to disable it. See `stitch_block_segmentations` for the semantics.
         num_workers: Number of parallel workers (threads for ``local``, tasks for distributed
             backends) for the tile-segmentation, core-assembly, overlap-counting and relabeling phases.
         job_type: Execution backend: one of ``"local"``, ``"subprocess"`` or ``"slurm"``.
@@ -799,6 +823,7 @@ def stitch_segmentation(
         raise ValueError(f"The input shape {tuple(src.shape)} does not start with the spatial shape {shape}.")
     tile_shape, tile_overlap = _check_tiling(shape, tile_shape, tile_overlap)
     _check_stitching_args(beta, overlap_metric, min_overlap, competition_disaffinity)
+    overlap_metric = _resolve_metric(overlap_metric, "halo")
 
     out_array = _prepare_output(output, shape, job_type)
     out = _check_output(out_array, shape)
@@ -827,7 +852,8 @@ def stitch_segmentation(
             num_workers=num_workers, job_type=job_type, job_config=job_config,
             return_before_stitching=return_before_stitching, progress=progress,
         )
-    except RunnerError as err:
+    except BaseException as err:
+        # The store is preserved on any failure (also an interrupt or an error of the in-process solve).
         if store_path is not None:
             err.add_note(f"The per-tile block store of this run is preserved at {store_path}; after fixing the "
                          "failure, the already segmented tiles can be stitched with stitch_block_segmentations(...).")
@@ -844,9 +870,9 @@ def stitch_tiled_segmentation(
     overlap: int = 1,
     with_background: bool = True,
     beta: float = 0.5,
-    overlap_metric: str = "geometric",
+    overlap_metric: Optional[str] = None,
     min_overlap: int = 1,
-    competition_disaffinity: Optional[float] = 0.8,
+    competition_disaffinity: Optional[float] = None,
     num_workers: int = 1,
     job_type: str = "local",
     job_config: Optional[RunnerConfig] = None,
@@ -873,12 +899,16 @@ def stitch_tiled_segmentation(
         beta: The boundary bias of the multicut; ``> 0.5`` biases towards over-segmentation,
             ``< 0.5`` towards under-segmentation. Must be in the exclusive range ``(0, 1)``.
         overlap_metric: How the merge probability of two touching objects is computed from their overlap
-            in the interface slabs; one of ``"geometric"`` (default), ``"iou"``, ``"dice"``, ``"min"``
-            or ``"max"``. See `stitch_block_segmentations` for the definitions.
+            in the interface slabs; one of ``"geometric"``, ``"iou"``, ``"dice"``, ``"min"`` or
+            ``"max"``. ``None`` selects ``"max"`` (the contact relative to the smaller of the two
+            cross-sections): a real continuation has almost all of its smaller cross-section in
+            contact, also when the object tapers towards the interface, while the strip left by two
+            misaligned boundaries covers only a few percent of either object. See
+            `stitch_block_segmentations` for the definitions.
         min_overlap: Correspondences with fewer overlapping voxels are ignored (absolute support).
         competition_disaffinity: The soft repulsion between two objects of one tile that both match the
-            same object of the neighbouring tile, as a disaffinity in ``(0, 1)``, or ``None`` to disable
-            it. See `stitch_block_segmentations` for the semantics of the default ``0.8``.
+            same object of the neighbouring tile, as a disaffinity in ``(0, 1)``, or ``None`` (the
+            default) to disable it. See `stitch_block_segmentations` for the semantics.
         num_workers: Number of parallel workers (threads for ``local``, tasks for distributed
             backends) for the block-wise phases.
         job_type: Execution backend: one of ``"local"``, ``"subprocess"`` or ``"slurm"``.
@@ -900,6 +930,7 @@ def stitch_tiled_segmentation(
     if int(overlap) < 1:
         raise ValueError(f"overlap must be at least 1, got {overlap}.")
     _check_stitching_args(beta, overlap_metric, min_overlap, competition_disaffinity)
+    overlap_metric = _resolve_metric(overlap_metric, "interface")
     out_array = _prepare_output(output, shape, job_type)
 
     # The graph nodes are all ids of the segmentation (a block-wise reduction, no whole-volume pass).

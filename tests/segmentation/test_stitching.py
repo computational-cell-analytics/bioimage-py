@@ -18,6 +18,7 @@ import pytest
 import bioimage_cpp as bic
 import bioimage_py as bp
 from bioimage_py.runner import RunnerConfig, RunnerError
+from bioimage_py.segmentation import stitching
 from bioimage_py.util import get_blocking
 
 # The blob generator lives in scikit-image; skip the whole module if it is not installed.
@@ -233,14 +234,14 @@ def test_one_to_many_is_side_independent():
         (_LookupSegmenter(_SHAPE2, _TILE2, _HALO2, {0: split, 1: whole}), (40, 25), [(25, 25), (25, 35)]),
     ]
     for segmenter, whole_point, half_points in cases:
-        # Default competition: one neighbouring tile cannot override the tile-local split, the whole
+        # With competition one neighbouring tile cannot override the tile-local split, the whole
         # object joins exactly one of the halves (the other one stays a separate object).
-        stitched = _stitch(segmenter)
+        stitched = _stitch(segmenter, competition_disaffinity=0.8)
         assert _n_objects(stitched) == 2
         assert sum(stitched[whole_point] == stitched[p] for p in half_points) == 1
-        # Without competition the correspondences merge transitively.
-        merged = _stitch(segmenter, competition_disaffinity=None)
-        assert _n_objects(merged) == 1
+        # Without competition (the default) the correspondences merge transitively.
+        assert _n_objects(_stitch(segmenter)) == 1
+        assert _n_objects(_stitch(segmenter, competition_disaffinity=None)) == 1
 
 
 def test_two_agreeing_neighbours_override_split():
@@ -249,10 +250,12 @@ def test_two_agreeing_neighbours_override_split():
     whole = _paint(shape, [(1, (slice(24, 72), slice(8, 24), slice(8, 24)))])
     split = _paint(shape, [(1, (slice(24, 72), slice(8, 24), slice(8, 16))),
                            (2, (slice(24, 72), slice(8, 24), slice(16, 24)))])
-    stitched = _stitch(_LookupSegmenter(shape, tile_shape, halo, {0: whole, 1: split, 2: whole}))
+    stitched = _stitch(_LookupSegmenter(shape, tile_shape, halo, {0: whole, 1: split, 2: whole}),
+                       competition_disaffinity=0.8)
     assert _n_objects(stitched) == 1
     # With a single agreeing neighbour the split is kept (the whole object joins one half).
-    stitched = _stitch(_LookupSegmenter((64, 32, 32), tile_shape, halo, {0: whole[:64], 1: split[:64]}))
+    stitched = _stitch(_LookupSegmenter((64, 32, 32), tile_shape, halo, {0: whole[:64], 1: split[:64]}),
+                       competition_disaffinity=0.8)
     assert _n_objects(stitched) == 2
 
 
@@ -429,6 +432,22 @@ def test_stitch_block_segmentations_validation():
         bp.segmentation.stitch_block_segmentations(store, shape, tile_shape, tile_overlap)
 
 
+def test_block_store_note_on_any_failure(zarr_factory, tmp_path, monkeypatch):
+    # A failure outside the runner (here: the in-process solve) also reports the preserved block store.
+    def _fail(*args, **kwargs):
+        raise MemoryError("solve failed on purpose")
+
+    monkeypatch.setattr(stitching, "_solve_correspondence_graph", _fail)
+    data = _get_data()
+    zout = zarr_factory(shape=data.shape, chunks=(128, 128), dtype="uint64", fill=0)
+    with pytest.raises(MemoryError) as excinfo:
+        bp.segmentation.stitch_segmentation(data, _segment, (128, 128), (32, 32), output=zout,
+                                            job_config=RunnerConfig(tmp_root=str(tmp_path)))
+    notes = getattr(excinfo.value, "__notes__", [])
+    path = re.search(r"preserved at (\S+);", notes[0]).group(1)
+    assert os.path.exists(path) and path.startswith(str(tmp_path))
+
+
 def test_block_store_preserved_on_failure(zarr_factory, tmp_path):
     data = _get_data()
     zin = zarr_factory(data.astype("uint8"), chunks=(128, 128))
@@ -462,6 +481,39 @@ def test_stitch_tiled_segmentation_no_background():
     assert stitched[25, 0] == stitched[40, 0] != stitched[10, 0]
     # The input is not mutated.
     assert tiled[0, 0] == 0
+
+
+def test_stitch_tiled_segmentation_default_metric_keeps_tapering_object():
+    # The object is 20 pixels wide in tile 0's interface row and tapers to 4 pixels in tile 1's: the
+    # contact covers all of the smaller cross-section ("max", the default for interface evidence), but
+    # only 4 / sqrt(20 * 4) ~ 0.45 of the geometric mean.
+    tiled = _paint(_SHAPE2, [(1, (slice(10, 32), slice(20, 40))), (2, (slice(32, 50), slice(28, 32)))],
+                   dtype="uint64")
+    assert _n_objects(bp.segmentation.stitch_tiled_segmentation(tiled, _TILE2)) == 1
+    assert _n_objects(bp.segmentation.stitch_tiled_segmentation(tiled, _TILE2, overlap_metric="geometric")) == 2
+
+
+def test_default_overlap_metric_depends_on_evidence():
+    assert stitching._resolve_metric(None, "halo") == "geometric"
+    assert stitching._resolve_metric(None, "interface") == "max"
+    assert stitching._resolve_metric("iou", "interface") == "iou"
+
+
+# --- the in-process solve ---
+
+@pytest.mark.parametrize("n_threads", [1, 4])
+def test_solve_correspondence_graph_independent_conflicts(n_threads):
+    # Two independent conflict components (0, 1, 2) and (3, 4, 5): a chain of two attractive edges whose
+    # end nodes repel each other, so the weaker attractive edge is cut. (6, 7) is conflict-free and
+    # merged as a whole; 8 is isolated.
+    uv = np.array([[0, 1], [0, 2], [1, 2], [3, 4], [3, 5], [4, 5], [6, 7]], dtype="uint64")
+    costs = np.array([3.0, -5.0, 1.0, 1.0, -5.0, 3.0, 2.0])
+    labels = stitching._solve_correspondence_graph(9, uv, costs, n_threads=n_threads)
+    assert labels[0] == labels[1] != labels[2]
+    assert labels[3] != labels[4] == labels[5]
+    assert labels[6] == labels[7]
+    assert len(np.unique(labels)) == 6
+    assert set(np.unique(labels).tolist()) == set(range(6))  # dense labels
 
 
 # --- local / subprocess parity (the headline correctness guarantee) ---
