@@ -219,8 +219,10 @@ block-wise hierarchical `segmentation.blockwise_multicut` / `blockwise_lifted_mu
 sub-problem solves distributed via the runner (`local` / `subprocess` / `slurm`), the reduce in-process
 — verified by `tests/test_blockwise_multicut.py` (block-wise == whole-graph partition on a clean
 problem, `local == subprocess` across workers and `n_levels`) and `tests/test_lifted_multicut.py`). The
-slurm-only tests in `tests/test_slurm_runner.py` are skipped unless
-`sbatch` is on `PATH` and `BIOIMAGE_PY_SHARED_TMP` points at a shared filesystem; `subprocess` stays the
+slurm-only tests (`tests/test_slurm_runner.py`, `tests/graph/test_distributed_rag_slurm.py`,
+`tests/segmentation/test_segmentation_slurm.py` — block-wise multicut + stitching) are skipped unless
+`sbatch` is on `PATH` and `BIOIMAGE_PY_SHARED_TMP` points at a shared filesystem (partition defaults to
+`standard96s:test`, override via `BIOIMAGE_PY_SLURM_PARTITION`); `subprocess` stays the
 CI proxy for the shared protocol. Note the slurm runner's key subtlety: per-task `.success` sentinels are
 written on compute nodes but can take up to the NFS attribute-cache timeout (~60 s) to become visible to
 the orchestrating node, so success is detected via the sentinel while the lag-free `sacct` `State`
