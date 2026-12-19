@@ -36,7 +36,7 @@ def _cfg(tmp_root, **overrides):
     """Build a small SlurmConfig for quick CPU test jobs (duplicated from test_slurm_runner.py)."""
     params = dict(
         tmp_root=tmp_root,
-        partition=os.environ.get("BIOIMAGE_PY_SLURM_PARTITION", "standard96:test"),
+        partition=os.environ.get("BIOIMAGE_PY_SLURM_PARTITION", "standard96s:test"),
         account=os.environ.get("BIOIMAGE_PY_SLURM_ACCOUNT", "nim00007"),
         time="00:10:00",
         cpus_per_task=1,
