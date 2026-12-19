@@ -15,6 +15,8 @@ import cloudpickle
 import numpy as np
 import pytest
 
+from scipy.ndimage import binary_erosion
+
 import bioimage_cpp as bic
 import bioimage_py as bp
 from bioimage_py.runner import RunnerConfig, RunnerError
@@ -42,6 +44,17 @@ def _segment(tile, tile_id=None):
 def _segment_no_background(tile, tile_id=None):
     """Label a tile and shift by 1 so there is no background (0) label."""
     return bic.segmentation.label(tile > 0, connectivity=1).astype("uint32") + 1
+
+
+def _segment_skip_tile_1(tile, tile_id=None):
+    """Label a tile, but return only background for tile 1 (a tile that misses its objects)."""
+    seg = _segment(tile)
+    return np.zeros_like(seg) if tile_id == 1 else seg
+
+
+def _segment_erode_tile_1(tile, tile_id=None):
+    """Label a tile, but erode the foreground of tile 1 first (a tile that segments its objects smaller)."""
+    return _segment(binary_erosion(tile > 0, iterations=2) if tile_id == 1 else tile)
 
 
 def _failing_segment(tile, tile_id=None):
@@ -404,6 +417,12 @@ def test_stitching_arguments_are_validated():
         bp.segmentation.stitch_segmentation(data, _segment, _TILE2, _HALO2, min_size=5, with_background=False)
     with pytest.raises(ValueError, match="dtype uint64"):
         bp.segmentation.stitch_segmentation(data, _segment, _TILE2, _HALO2, output=np.zeros(_SHAPE2, "uint32"))
+    with pytest.raises(ValueError, match="complete_from_halo"):
+        bp.segmentation.stitch_segmentation(data, _segment, _TILE2, _HALO2, complete_from_halo=True,
+                                            evidence="interface")
+    with pytest.raises(ValueError, match="complete_from_halo"):
+        bp.segmentation.stitch_segmentation(data, _segment_no_background, _TILE2, _HALO2, complete_from_halo=True,
+                                            with_background=False)
 
 
 def test_stitch_segmentation_output_required_for_distributed():
@@ -618,6 +637,57 @@ def test_stitch_segmentation_min_size(evidence):
     assert _same_partition(filtered, expected)
 
 
+# --- complete_from_halo (the scenarios of PR #28) ---
+
+def _ball_across_tile_border(ndim):
+    """A ball in the tiles 0 and 1 of a tiling with tile shape 64; it crosses their border on the last axis."""
+    shape, center = ((128, 128), (30, 62)) if ndim == 2 else ((64, 128, 128), (30, 30, 62))
+    return sum((g - c) ** 2 for g, c in zip(np.indices(shape), center)) <= 8 ** 2
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_complete_from_halo_completes_missed_object(ndim):
+    data = _ball_across_tile_border(ndim)
+    kwargs = dict(tile_shape=(64,) * ndim, tile_overlap=(16,) * ndim)
+    # Tile 0 writes only its core, so the ball is cut at the border to tile 1, which misses it.
+    cut = np.asarray(bp.segmentation.stitch_segmentation(data, _segment_skip_tile_1, **kwargs))
+    assert np.array_equal(cut > 0, data & (np.arange(data.shape[-1]) < 64))
+    completed = np.asarray(bp.segmentation.stitch_segmentation(data, _segment_skip_tile_1,
+                                                               complete_from_halo=True, **kwargs))
+    assert np.array_equal(completed, data.astype("uint64"))
+
+
+def test_complete_from_halo_keeps_tile_results():
+    # Tile 1 segments the ball smaller. It has its own part of the ball, so its core does not change.
+    data = _ball_across_tile_border(2)
+    stitched = np.asarray(bp.segmentation.stitch_segmentation(data, _segment_erode_tile_1, (64, 64), (16, 16),
+                                                              complete_from_halo=True))
+    assert _n_objects(stitched) == 1
+    assert np.array_equal(stitched[:64, 64:] > 0, binary_erosion(data, iterations=2)[:64, 64:])
+
+    # Tiles that agree give the same result with and without the completion.
+    data = _get_data()
+    plain = bp.segmentation.stitch_segmentation(data, _segment, (128, 128), (32, 32))
+    completed = bp.segmentation.stitch_segmentation(data, _segment, (128, 128), (32, 32), complete_from_halo=True)
+    assert np.array_equal(plain, completed)
+
+
+def test_complete_from_halo_sparse_ids():
+    # Sparse tile-local ids of an external block store use the id-mapping fallback of the completion.
+    data = _ball_across_tile_border(2)
+    shape, tile_shape, tile_overlap = data.shape, (64, 64), (16, 16)
+    store = np.zeros(bp.segmentation.block_store_shape(shape, tile_shape, tile_overlap), dtype="uint64")
+    blocking = get_blocking(shape, tile_shape)
+    for block_id in range(blocking.number_of_blocks):
+        outer = blocking.get_block_with_halo(block_id, list(tile_overlap)).outer_block
+        labels = _segment_skip_tile_1(data[tuple(slice(int(b), int(e)) for b, e in zip(outer.begin, outer.end))],
+                                      block_id)
+        store[(block_id,) + tuple(slice(0, s) for s in labels.shape)] = labels
+    completed = bp.segmentation.stitch_block_segmentations(store * np.uint64(10 ** 9), shape, tile_shape,
+                                                           tile_overlap, complete_from_halo=True)
+    assert np.array_equal(completed, data.astype("uint64"))
+
+
 def test_stitch_tiled_segmentation_min_size():
     data = _get_data(size=512)
     tiled, _ = _make_tiled(data, (256, 256))
@@ -790,6 +860,21 @@ def test_stitch_segmentation_interface_parity(job_type, num_workers, zarr_factor
     )
     assert np.array_equal(np.asarray(local), zout[:])
     # Nothing is left behind: no block store, and the temporary overlap table and labeling are removed.
+    assert not [name for name in os.listdir(tmp_path) if name.startswith("bioimage_py_")]
+
+
+def test_complete_from_halo_parity(zarr_factory, tmp_path):
+    data = _ball_across_tile_border(2)
+    local = bp.segmentation.stitch_segmentation(data, _segment_skip_tile_1, (64, 64), (16, 16),
+                                                complete_from_halo=True)
+
+    zin = zarr_factory(data.astype("uint8"), chunks=(64, 64))
+    zout = zarr_factory(shape=data.shape, chunks=(64, 64), dtype="uint64", fill=0)
+    bp.segmentation.stitch_segmentation(
+        zin, _segment_skip_tile_1, (64, 64), (16, 16), output=zout, job_type="subprocess", num_workers=3,
+        complete_from_halo=True, job_config=RunnerConfig(tmp_root=str(tmp_path)),
+    )
+    assert np.array_equal(np.asarray(local), zout[:])
     assert not [name for name in os.listdir(tmp_path) if name.startswith("bioimage_py_")]
 
 
