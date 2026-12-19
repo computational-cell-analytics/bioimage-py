@@ -12,6 +12,7 @@ import bioimage_py as bp
 from bioimage_py.graph import distributed_rag
 from bioimage_py.segmentation import (blockwise_lifted_multicut, blockwise_multicut,
                                       lifted_multicut_kernighan_lin, multicut_kernighan_lin, relabel)
+from bioimage_py.segmentation._blockwise_common import build_lifted_edge_index, find_inner_lifted_edges
 
 # 4x4 superpixels of 8x8 (a 32x32 volume); macro clusters are 2x2 blocks of superpixels (4 macros).
 _SP_SIZE = 8
@@ -115,6 +116,26 @@ def _lifted_matters_problem():
     lifted_uv = np.array(pairs, dtype="uint64")
     lifted_costs = np.full(len(lifted_uv), 50.0)
     return sp, macro, graph, costs, lifted_uv, lifted_costs
+
+
+@pytest.mark.parametrize("sorted_edges", [True, False])
+def test_find_inner_lifted_edges(sorted_edges, rng):
+    n_nodes = 200
+    lifted_uv = rng.integers(0, n_nodes, size=(2000, 2)).astype("uint64")
+    lifted_uv = lifted_uv[lifted_uv[:, 0] != lifted_uv[:, 1]]
+    if sorted_edges:
+        lifted_uv = lifted_uv[np.argsort(lifted_uv[:, 0], kind="stable")]
+    index = build_lifted_edge_index(lifted_uv, n_nodes)
+    assert (index[0] is None) == sorted_edges
+
+    for node_list in (np.unique(rng.integers(0, n_nodes, size=60)).astype("uint64"),
+                      np.zeros(0, dtype="uint64")):
+        expected = np.flatnonzero(np.isin(lifted_uv[:, 0], node_list) & np.isin(lifted_uv[:, 1], node_list))
+        np.testing.assert_array_equal(find_inner_lifted_edges(lifted_uv, node_list, index), expected)
+
+    empty_uv = np.zeros((0, 2), dtype="uint64")
+    empty_index = build_lifted_edge_index(empty_uv, n_nodes)
+    assert find_inner_lifted_edges(empty_uv, np.arange(5, dtype="uint64"), empty_index).size == 0
 
 
 @pytest.mark.parametrize("n_levels", [1, 2, 3])
