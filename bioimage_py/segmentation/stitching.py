@@ -8,25 +8,30 @@ node per tile-local object, one edge per measured correspondence -- to decide wh
 and the same.
 
 - `stitch_segmentation` runs a user segmentation function tile-wise (each tile read with a halo) and
-  stitches the results. The halo region -- segmented by a tile but not written into the result -- is
-  where the two neighbouring predictions of the *same* voxels are compared.
+  stitches the results. With ``evidence="halo"`` the halo region -- segmented by a tile but not written
+  into the result -- is where the two neighbouring predictions of the *same* voxels are compared; with
+  ``evidence="interface"`` only the tile cores are kept and the objects are compared by their contact
+  across the tile interfaces, which needs no temporary store of the haloed tiles.
 - `stitch_block_segmentations` stitches haloed tile segmentations that were produced externally and
   written into a *block store* (one slot per tile, see `block_store_shape`), e.g. by a pool of
-  persistent GPU workers. It is the second half of `stitch_segmentation`.
+  persistent GPU workers. It is the second half of `stitch_segmentation` with ``evidence="halo"``.
 - `stitch_tiled_segmentation` stitches an already-tiled segmentation (unique ids per tile, tiles
   non-overlapping) by measuring the overlap of objects *touching* across tile interfaces.
 
 Compared to elf's stitcher, correspondences are used directly as graph edges (two objects that agree
 in the halo are merged even if their written cores do not touch at the tile boundary), the overlap
-confidence is symmetric (``overlap_metric``) and support-aware (``min_overlap``), and *competing*
-correspondences -- two objects of one tile that both match the same object of the neighbouring tile
--- can be represented by soft repulsive edges (``competition_disaffinity``, off by default).
+confidence is support-aware (``overlap_metric``, ``min_overlap``), and *competing* correspondences --
+two objects of one tile that both match the same object of the neighbouring tile -- can be represented
+by soft repulsive edges (``competition_disaffinity``, off by default).
 
 The per-voxel phases (tile segmentation, core assembly, overlap counting, the final relabeling) run
 through the `bioimage_py` runner and scale across the ``local`` / ``subprocess`` / ``slurm`` backends.
 Only the compact correspondence graph -- O(number of tile-local objects), not O(voxels) -- is built and
-solved in the orchestrating process; the solved node labeling is written back with the canonical
-node-label writer :func:`bioimage_py.segmentation.relabel`.
+solved in the orchestrating process. The tile-local ids are made globally unique with *compact*
+per-tile offsets (the cumulative number of ids of the preceding tiles), so the solved node labeling is
+a dense 1D array that the canonical node-label writer :func:`bioimage_py.segmentation.relabel` applies
+with ``numpy.take``. The measured correspondences can be kept as a Parquet table (``overlap_table``),
+and objects below ``min_size`` can be removed with the same final write.
 """
 from __future__ import annotations
 
@@ -34,19 +39,25 @@ import os
 import shutil
 import tempfile
 import warnings
-from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import bioimage_cpp as bic
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from ..progress import ProgressLike
 from ..runner import get_runner
+from ..runner.base import Runner
 from ..runner.config import RunnerConfig
-from ..sources import Source, SourceLike, as_source, capture_source, resolve_source
+from ..runner.reducer import _resolve_reduction_batch_size
+from ..sources import Source, SourceLike, SourceSpec, as_source, capture_source, from_spec, resolve_source
 from ..stats.unique import unique
-from ..util import BlockDescriptor, ComputeFn, full_roi, get_blocking, is_inmemory_numpy, to_roi
+from ..tables import TableDataset
+from ..util import (BlockDescriptor, ComputeFn, full_roi, get_blocking, is_inmemory_numpy, same_array,
+                    to_roi)
 from .multicut import compute_edge_costs, multicut_decomposition
-from .relabel import relabel
+from .relabel import _make_cleanup, _persist_labeling, relabel
 
 __all__ = ["block_store_shape", "stitch_block_segmentations", "stitch_segmentation",
            "stitch_tiled_segmentation"]
@@ -54,57 +65,137 @@ __all__ = ["block_store_shape", "stitch_block_segmentations", "stitch_segmentati
 #: The supported overlap metrics (see the ``overlap_metric`` argument of `stitch_segmentation`).
 OVERLAP_METRICS = ("geometric", "iou", "dice", "min", "max")
 
+#: The kinds of evidence `stitch_segmentation` can measure the correspondences on.
+EVIDENCE = ("halo", "interface")
+
 #: The default overlap metric per kind of evidence. ``"halo"``: the two predictions of the same voxels
 #: are compared, so a symmetric measure is appropriate. ``"interface"``: the objects are compared across
 #: a tile interface (different voxels), where an object that tapers towards the interface has a small
 #: cross-section on one side; normalizing by the smaller object (``"max"``) keeps such continuations.
 DEFAULT_OVERLAP_METRICS = {"halo": "geometric", "interface": "max"}
 
-# Column layout of the per-face correspondence rows returned by the overlap stages (all uint64):
-# the two (offset) ids, their overlap count, their sizes within the face, the face axis and the two
-# tile ids the labels belong to.
+# Column layout of the per-face correspondence rows returned by the overlap stages (all uint64): the two
+# ids, their overlap count, their sizes within the face, the face axis and the two tile ids the labels
+# belong to. The ids are tile-local when the rows are measured (the offsets are added in the
+# orchestrator, see `_globalize_rows`); `stitch_tiled_segmentation` measures global ids.
 _LABEL_A, _LABEL_B, _COUNT, _SIZE_A, _SIZE_B, _AXIS, _BLOCK_A, _BLOCK_B = range(8)
 _N_COLUMNS = 8
+_OVERLAP_COLUMNS = ("label_a", "label_b", "count", "size_a", "size_b", "axis", "block_a", "block_b")
+#: The schema of the overlap table (see the ``overlap_table`` argument of `stitch_segmentation`).
+OVERLAP_SCHEMA = pa.schema([pa.field(name, pa.uint64(), nullable=False) for name in _OVERLAP_COLUMNS])
+
+# A label image whose largest id is at most `_COMPACT_FACTOR * size + _COMPACT_MIN` is counted / relabeled
+# with a lookup table over its id range (O(size)); otherwise by sorting.
+_COMPACT_FACTOR, _COMPACT_MIN = 4, 2 ** 16
+# The node labeling is a dense array over the global id range when that range is at most
+# `_DENSE_LABELING_FACTOR * number_of_nodes + _DENSE_LABELING_MIN` long, otherwise a dict (sparse ids).
+_DENSE_LABELING_FACTOR, _DENSE_LABELING_MIN = 8, 2 ** 20
 
 
 # ---------------------------------------------------------------------------------------------
-# Id offsets and validation of tile-local label images.
+# Tile-local label images: validation, counting, consecutive relabeling and the compact id offsets.
 # ---------------------------------------------------------------------------------------------
 
-def _block_offset(block_id: int, offset_factor: int, with_background: bool) -> int:
-    """The id offset of a tile: ``block_id * offset_factor`` (plus 1 without background, so no id is 0)."""
-    return int(block_id) * int(offset_factor) + (0 if with_background else 1)
-
-
-def _apply_offset(labels: np.ndarray, offset: int, with_background: bool) -> np.ndarray:
-    """Return ``labels`` as uint64 shifted by ``offset``; with background only non-zero ids are shifted."""
-    labels = labels.astype("uint64", copy=True)
-    if offset == 0:
-        return labels
-    if with_background:
-        labels[labels != 0] += np.uint64(offset)
-    else:
-        labels += np.uint64(offset)
-    return labels
-
-
-def _validate_tile_labels(labels: np.ndarray, expected_shape: Tuple[int, ...], offset_factor: int,
-                          what: str) -> None:
-    """Validate a tile-local label image: shape, integer dtype and the id range ``[0, offset_factor)``."""
+def _validate_tile_labels(labels: np.ndarray, expected_shape: Tuple[int, ...], what: str) -> None:
+    """Validate a tile-local label image: shape, integer dtype and non-negative ids."""
     if tuple(labels.shape) != tuple(expected_shape):
         raise ValueError(f"{what} has shape {tuple(labels.shape)}, expected the haloed tile shape "
                          f"{tuple(expected_shape)}.")
     if not np.issubdtype(labels.dtype, np.integer):
         raise ValueError(f"{what} must be an integer label image, got dtype {labels.dtype}.")
-    if labels.size:
-        lo, hi = int(labels.min()), int(labels.max())
-        if lo < 0 or hi >= offset_factor:
-            raise ValueError(f"{what} has ids in [{lo}, {hi}]; tile-local ids must be non-negative and "
-                             f"smaller than prod(haloed tile shape) = {offset_factor}.")
+    if labels.size and np.issubdtype(labels.dtype, np.signedinteger) and int(labels.min()) < 0:
+        raise ValueError(f"{what} has negative ids; tile-local ids must be non-negative.")
+
+
+def _is_compact(labels: np.ndarray) -> bool:
+    """Whether the id range of a (non-empty, non-negative) label image is small enough for a lookup table."""
+    return int(labels.max()) <= _COMPACT_FACTOR * labels.size + _COMPACT_MIN
+
+
+def _label_counts(labels: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """The sorted ids of a non-negative label image and their voxel counts (both uint64)."""
+    flat = labels.reshape(-1)
+    if flat.size == 0:
+        return np.zeros((0,), dtype="uint64"), np.zeros((0,), dtype="uint64")
+    if _is_compact(flat):
+        counts = np.bincount(flat.astype(np.intp, copy=False))
+        ids = np.flatnonzero(counts)
+        return ids.astype("uint64"), counts[ids].astype("uint64")
+    ids, counts = np.unique(flat, return_counts=True)
+    return ids.astype("uint64"), counts.astype("uint64")
+
+
+def _object_counts(labels: np.ndarray, with_background: bool) -> Tuple[np.ndarray, np.ndarray]:
+    """The object ids of a label image and their sizes (as `_label_counts`, without the background 0)."""
+    ids, counts = _label_counts(labels)
+    if with_background and len(ids) and ids[0] == 0:
+        ids, counts = ids[1:], counts[1:]
+    return ids, counts
+
+
+def _relabel_consecutive(labels: np.ndarray, with_background: bool) -> Tuple[np.ndarray, np.ndarray]:
+    """Relabel a tile-local label image consecutively; returns ``(labels, object sizes)``.
+
+    With background the objects get the ids ``1 .. n`` (0 stays 0), without the ids ``0 .. n - 1``; the
+    order of the ids is kept. The sizes (uint64, one per object, in id order) give ``n``.
+    """
+    ids, sizes = _object_counts(labels, with_background)
+    first = 1 if with_background else 0
+    if len(ids) == 0:
+        return np.zeros(labels.shape, dtype="uint64"), sizes
+    new_ids = np.arange(first, first + len(ids), dtype="uint64")
+    if _is_compact(labels):
+        lookup = np.zeros(int(ids[-1]) + 1, dtype="uint64")
+        lookup[ids.astype(np.intp)] = new_ids
+        return lookup[labels], sizes
+    relabeled = new_ids[np.searchsorted(ids, labels.astype("uint64", copy=False)).clip(max=len(ids) - 1)]
+    if with_background:
+        relabeled[labels == 0] = 0
+    return relabeled, sizes
+
+
+def _id_range(labels: np.ndarray, with_background: bool) -> int:
+    """The number of id slots a tile-local label image needs: its largest id (plus 1 without background)."""
+    if labels.size == 0:
+        return 0
+    return int(labels.max()) + (0 if with_background else 1)
+
+
+def _compact_offsets(id_ranges: Sequence[int]) -> Tuple[np.ndarray, int]:
+    """The per-tile id offsets (the cumulative id ranges of the preceding tiles) and the total id count.
+
+    With the offsets the tile-local id ``l`` of tile ``t`` becomes the global id ``offsets[t] + l`` (with
+    background; 0 stays 0) or ``offsets[t] + l + 1`` (without, so that no object has id 0): the global
+    ids are ``1 .. total``, and dense when the tile-local ids are consecutive.
+    """
+    total = 0
+    offsets = []
+    for id_range in id_ranges:
+        offsets.append(total)
+        total += int(id_range)
+    if total >= int(np.iinfo(np.uint64).max):
+        raise ValueError("Label id overflow: the total number of tile-local ids exceeds uint64.")
+    return np.asarray(offsets, dtype="uint64"), total
+
+
+def _to_global(labels: np.ndarray, offset: int, with_background: bool) -> np.ndarray:
+    """Return tile-local ``labels`` as global uint64 ids (see `_compact_offsets`)."""
+    labels = labels.astype("uint64", copy=True)
+    if with_background:
+        if offset:
+            labels[labels != 0] += np.uint64(offset)
+    else:
+        labels += np.uint64(offset + 1)
+    return labels
+
+
+def _block_id(blocking: "bic.utils.Blocking", begin: Sequence[int]) -> int:
+    """The id of the tile that starts at ``begin``."""
+    return int(blocking.coordinates_to_block_id([int(c) for c in begin]))
 
 
 # ---------------------------------------------------------------------------------------------
-# Overlap counting (shared) + per-block compute functions.
+# Overlap counting: the shared face kernel and the per-tile row functions.
 # ---------------------------------------------------------------------------------------------
 
 def _group_sums(keys: np.ndarray, values: np.ndarray) -> np.ndarray:
@@ -151,47 +242,52 @@ def _face_overlap_rows(face_a: np.ndarray, face_b: np.ndarray, axis: int, block_
     return rows
 
 
-def _make_tiled_overlap(shape: Tuple[int, ...], tile_shape: Tuple[int, ...], overlap: int, ndim: int,
-                        with_background: bool) -> ComputeFn:
-    """Build the overlap compute fn for `stitch_tiled_segmentation` (abutting slabs of the input)."""
+# A per-tile row function: ``tile id -> (K, 8) rows or None``. It is cloudpickled for the distributed
+# backends, so it captures the compared source as a handle (see `capture_source`).
+RowsFn = Callable[[int], Optional[np.ndarray]]
 
-    def _compute(block: BlockDescriptor, inputs: Sequence[Source], outputs: Sequence[Source],
-                 mask: Optional[Source]) -> Optional[np.ndarray]:
-        seg = inputs[0]
+
+def _make_interface_rows(shape: Tuple[int, ...], tile_shape: Tuple[int, ...], width: int, with_background: bool,
+                         seg_handle: Union[Source, SourceSpec]) -> RowsFn:
+    """Build the row function over abutting interface slabs of a tiled label image (``width`` voxels thick)."""
+    ndim = len(shape)
+
+    def _rows(block_id: int) -> Optional[np.ndarray]:
+        seg = resolve_source(seg_handle)
         blocking = get_blocking(shape, tile_shape)
-        block_id = blocking.coordinates_to_block_id([int(c) for c in block.begin])
+        block = blocking.get_block(int(block_id))
+        beg = [int(b) for b in block.begin]
+        end = [int(e) for e in block.end]
         rows: List[np.ndarray] = []
         for axis in range(ndim):
-            ngb_id = blocking.get_neighbor_id(block_id, axis, True)
+            ngb_id = blocking.get_neighbor_id(int(block_id), axis, True)
             if ngb_id == -1:
                 continue
-            beg = [int(b) for b in block.begin]
-            end = [int(e) for e in block.end]
-            # This tile's first `overlap` slab along the axis (clipped to the tile) and the lower
+            # This tile's first `width` slab along the axis (clipped to the tile) and the lower
             # neighbour's abutting slab of the same width just below it; the full tile on the other axes.
-            width = min(int(overlap), end[axis] - beg[axis])
-            this_roi = tuple(slice(beg[d], beg[d] + width) if d == axis else slice(beg[d], end[d])
+            w = min(int(width), end[axis] - beg[axis])
+            this_roi = tuple(slice(beg[d], beg[d] + w) if d == axis else slice(beg[d], end[d])
                              for d in range(ndim))
-            ngb_roi = tuple(slice(beg[d] - width, beg[d]) if d == axis else slice(beg[d], end[d])
+            ngb_roi = tuple(slice(beg[d] - w, beg[d]) if d == axis else slice(beg[d], end[d])
                             for d in range(ndim))
-            r = _face_overlap_rows(seg[this_roi], seg[ngb_roi], axis, block_id, ngb_id, with_background)
+            r = _face_overlap_rows(seg[this_roi], seg[ngb_roi], axis, int(block_id), int(ngb_id), with_background)
             if r is not None:
                 rows.append(r)
         return np.concatenate(rows, axis=0) if rows else None
 
-    return _compute
+    return _rows
 
 
-def _make_store_overlap(shape: Tuple[int, ...], tile_shape: Tuple[int, ...], tile_overlap: Tuple[int, ...],
-                        offset_factor: int, with_background: bool, store_handle, ndim: int) -> ComputeFn:
-    """Build the overlap compute fn over haloed tiles (reads the shared halo faces from the block store)."""
+def _make_store_rows(shape: Tuple[int, ...], tile_shape: Tuple[int, ...], tile_overlap: Tuple[int, ...],
+                     with_background: bool, store_handle: Union[Source, SourceSpec]) -> RowsFn:
+    """Build the row function over haloed tiles (reads the shared halo faces from the block store)."""
+    ndim = len(shape)
+    halo = [int(h) for h in tile_overlap]
 
-    def _compute(block: BlockDescriptor, inputs: Sequence[Source], outputs: Sequence[Source],
-                 mask: Optional[Source]) -> Optional[np.ndarray]:
+    def _rows(block_id: int) -> Optional[np.ndarray]:
         store = resolve_source(store_handle)
         blocking = get_blocking(shape, tile_shape)
-        block_id = blocking.coordinates_to_block_id([int(c) for c in block.begin])
-        halo = [int(h) for h in tile_overlap]
+        block_id = int(block_id)
         rows: List[np.ndarray] = []
         for axis in range(ndim):
             ngb_id = blocking.get_neighbor_id(block_id, axis, True)
@@ -203,68 +299,245 @@ def _make_store_overlap(shape: Tuple[int, ...], tile_shape: Tuple[int, ...], til
                 continue
             begin_a, end_a, begin_b, end_b = overlaps
             face_a = store[(block_id,) + tuple(slice(int(b), int(e)) for b, e in zip(begin_a, end_a))]
-            face_b = store[(ngb_id,) + tuple(slice(int(b), int(e)) for b, e in zip(begin_b, end_b))]
+            face_b = store[(int(ngb_id),) + tuple(slice(int(b), int(e)) for b, e in zip(begin_b, end_b))]
             if face_a.shape != face_b.shape:
                 raise RuntimeError(f"Internal error: mismatching face shapes {face_a.shape} / {face_b.shape} "
                                    f"for tiles {block_id} / {ngb_id}.")
-            r = _face_overlap_rows(face_a, face_b, axis, block_id, ngb_id, with_background)
-            if r is None:
-                continue
-            r[:, _LABEL_A] = _apply_offset(r[:, _LABEL_A], _block_offset(block_id, offset_factor, with_background),
-                                           with_background)
-            r[:, _LABEL_B] = _apply_offset(r[:, _LABEL_B], _block_offset(ngb_id, offset_factor, with_background),
-                                           with_background)
-            rows.append(r)
+            r = _face_overlap_rows(face_a, face_b, axis, block_id, int(ngb_id), with_background)
+            if r is not None:
+                rows.append(r)
         return np.concatenate(rows, axis=0) if rows else None
 
-    return _compute
+    return _rows
 
 
-def _make_segment(shape: Tuple[int, ...], tile_shape: Tuple[int, ...], seg_func: Callable, offset_factor: int,
-                  store_handle, input_handle, ndim: int, in_ndim: int) -> ComputeFn:
-    """Build the tile-segmentation stage: segment each haloed tile and write it into its store slot."""
+def _collect_rows(results: Optional[Sequence[Optional[np.ndarray]]]) -> np.ndarray:
+    """Concatenate per-tile correspondence rows into one ``(K, 8)`` uint64 array."""
+    rows = [r for r in (results or []) if r is not None and len(r)]
+    if not rows:
+        return np.zeros((0, _N_COLUMNS), dtype="uint64")
+    return np.concatenate(rows, axis=0)
+
+
+def _globalize_rows(rows: np.ndarray, offsets: np.ndarray, with_background: bool) -> np.ndarray:
+    """Turn the tile-local ids of correspondence rows into global ids (see `_compact_offsets`)."""
+    if len(rows) == 0:
+        return rows
+    shift = np.uint64(0 if with_background else 1)
+    rows = rows.copy()
+    rows[:, _LABEL_A] += offsets[rows[:, _BLOCK_A].astype(np.intp)] + shift
+    rows[:, _LABEL_B] += offsets[rows[:, _BLOCK_B].astype(np.intp)] + shift
+    return rows
+
+
+# ---------------------------------------------------------------------------------------------
+# The overlap table: a durable Parquet sink for the correspondence rows.
+# ---------------------------------------------------------------------------------------------
+
+def _make_overlap_batch(rows_fn: RowsFn) -> Callable[[Any, Any], None]:
+    """Build the batch function that writes the rows of a batch of tiles as one table part."""
+
+    def _batch(batch: Any, writer: Any) -> None:
+        rows = _collect_rows([rows_fn(int(block_id)) for block_id in batch])
+        columns = {name: np.ascontiguousarray(rows[:, i]) for i, name in enumerate(_OVERLAP_COLUMNS)}
+        writer.write(pa.table(columns, schema=OVERLAP_SCHEMA))
+
+    return _batch
+
+
+def _read_overlap_table(dataset: TableDataset, min_overlap: int) -> np.ndarray:
+    """Read the overlap table part by part into ``(K, 8)`` rows, dropping rows below ``min_overlap``."""
+    parts: List[np.ndarray] = []
+    for part in dataset.iter_parts():
+        if part.row_count == 0:
+            continue
+        table = pq.read_table(part.path, columns=list(_OVERLAP_COLUMNS))
+        rows = np.stack([np.asarray(table.column(name).to_numpy()) for name in _OVERLAP_COLUMNS], axis=1)
+        parts.append(rows[rows[:, _COUNT] >= np.uint64(int(min_overlap))])
+    return _collect_rows(parts).astype("uint64", copy=False)
+
+
+def _overlap_identity(source: Source) -> Tuple[Dict[str, Any], bool]:
+    """The identity of the label source the overlaps are measured on, and whether it is reopenable."""
+    from ..morphology._table_utils import source_identity
+
+    try:
+        return source_identity(source.to_spec(), source), True
+    except ValueError:  # an in-memory array has no identity beyond its layout
+        return {"kind": "memory", "shape": [int(s) for s in source.shape],
+                "dtype": np.dtype(source.dtype).str}, False
+
+
+def _count_overlaps(runner: Runner, rows_fn: RowsFn, n_tiles: int, source: Source, parameters: Mapping[str, Any],
+                    *, overlap_table: Optional[Union[str, os.PathLike]], reusable: bool, min_overlap: int,
+                    num_workers: int, job_type: str, progress: ProgressLike) -> np.ndarray:
+    """Run the overlap stage over all tiles and return the ``(K, 8)`` correspondence rows.
+
+    Without ``overlap_table`` a local run collects the rows in memory. Otherwise they are written to a
+    Parquet table dataset, one part per batch of tiles: at ``overlap_table`` if given (kept), else -- for
+    the distributed backends -- in a temporary folder under the runner temp root (removed on success).
+    A complete table at ``overlap_table`` with an identical definition is reused if ``reusable`` and the
+    measured source is reopenable; otherwise the path must be new.
+    """
+    if overlap_table is None and job_type == "local":
+        results = runner.map(rows_fn, n_tiles, num_workers=num_workers, has_return_val=True,
+                             name="stitch-overlaps", progress=progress)
+        return _collect_rows(results)
+
+    identity, reopenable = _overlap_identity(source)
+    tmp_dir: Optional[str] = None
+    if overlap_table is None:
+        tmp_dir = tempfile.mkdtemp(prefix="bioimage_py_stitch_overlaps_", dir=runner.config.tmp_root)
+        path = os.path.join(tmp_dir, "overlaps")
+    else:
+        path = os.path.abspath(os.fspath(overlap_table))
+        if not (reusable and reopenable) and os.path.isdir(path) and os.listdir(path):
+            raise ValueError(
+                f"overlap_table {path!r} already exists. The labels the overlaps are measured on are "
+                "recomputed, overwritten or held in memory by this call, so an existing table cannot be "
+                "reused; pass a new path."
+            )
+    batch_size = _resolve_reduction_batch_size(None, n_tiles)
+    dataset = TableDataset.create(
+        path, schema=OVERLAP_SCHEMA, schema_version=1, operation="stitch-overlaps", operation_version="1",
+        input_identities={"labels": identity}, parameters={**parameters, "tiles_per_batch": batch_size},
+    )
+    try:
+        dataset = runner.map_batches(_make_overlap_batch(rows_fn), n_items=n_tiles, batch_size=batch_size,
+                                     num_workers=num_workers, name="stitch-overlaps", result_sink=dataset,
+                                     progress=progress)
+        rows = _read_overlap_table(dataset, min_overlap)
+    except BaseException as err:
+        if tmp_dir is not None:
+            err.add_note(f"The temporary overlap table of this run is preserved at {path}.")
+        raise
+    if tmp_dir is not None:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    return rows
+
+
+# ---------------------------------------------------------------------------------------------
+# Per-block compute functions (the stages that read or write voxels through the runner).
+# ---------------------------------------------------------------------------------------------
+
+def _segment_tile(block: BlockDescriptor, seg_func: Callable, input_: Source, block_id: int, ndim: int,
+                  in_ndim: int) -> np.ndarray:
+    """Run the segmentation function on a haloed tile and validate its result."""
+    outer_roi = to_roi(block.outer_block)
+    if in_ndim > ndim:  # the input carries trailing channel axes beyond the spatial shape
+        outer_roi = outer_roi + tuple(slice(None) for _ in range(in_ndim - ndim))
+    tile_seg = np.asarray(seg_func(input_[outer_roi], block_id))
+    _validate_tile_labels(tile_seg, tuple(int(s) for s in block.outer_block.shape),
+                          f"The segmentation of tile {block_id}")
+    return tile_seg
+
+
+def _make_segment(shape: Tuple[int, ...], tile_shape: Tuple[int, ...], seg_func: Callable, with_background: bool,
+                  store_handle: Union[Source, SourceSpec], input_handle: Union[Source, SourceSpec], ndim: int,
+                  in_ndim: int) -> ComputeFn:
+    """Build the tile-segmentation stage of the halo evidence: segment each haloed tile into its store slot.
+
+    The tile-local ids are relabeled consecutively, so the global id range stays dense; the stage
+    returns the tile's id range.
+    """
 
     def _compute(block: BlockDescriptor, inputs: Sequence[Source], outputs: Sequence[Source],
-                 mask: Optional[Source]) -> None:
-        input_ = resolve_source(input_handle)
+                 mask: Optional[Source]) -> int:
         store = resolve_source(store_handle)
-        blocking = get_blocking(shape, tile_shape)
-        block_id = blocking.coordinates_to_block_id([int(c) for c in block.inner_block.begin])
-
-        outer_roi = to_roi(block.outer_block)
-        if in_ndim > ndim:  # the input carries trailing channel axes beyond the spatial shape
-            outer_roi = outer_roi + tuple(slice(None) for _ in range(in_ndim - ndim))
-        tile_seg = np.asarray(seg_func(input_[outer_roi], block_id))
-        _validate_tile_labels(tile_seg, tuple(int(s) for s in block.outer_block.shape), offset_factor,
-                              f"The segmentation of tile {block_id}")
+        block_id = _block_id(get_blocking(shape, tile_shape), block.inner_block.begin)
+        tile_seg = _segment_tile(block, seg_func, resolve_source(input_handle), block_id, ndim, in_ndim)
+        tile_seg, sizes = _relabel_consecutive(tile_seg, with_background)
         # Persist the haloed tile (tile-local ids) at the leading corner of its store slot.
         store[(block_id,) + tuple(slice(0, s) for s in tile_seg.shape)] = tile_seg.astype(store.dtype, copy=False)
-        return None
+        return len(sizes)
 
     return _compute
 
 
-def _make_assemble(shape: Tuple[int, ...], tile_shape: Tuple[int, ...], offset_factor: int,
-                   with_background: bool, store_handle) -> ComputeFn:
-    """Build the core-assembly stage: offset a tile's ids, write its core, return the core's ids."""
+def _make_segment_core(shape: Tuple[int, ...], tile_shape: Tuple[int, ...], seg_func: Callable,
+                       with_background: bool, input_handle: Union[Source, SourceSpec], ndim: int,
+                       in_ndim: int) -> ComputeFn:
+    """Build the tile-segmentation stage of the interface evidence: segment the haloed tile, keep its core.
+
+    The core is written into the output with consecutive tile-local ids (the offsets are only known
+    once all tiles are counted); the stage returns the sizes of the core's objects, in id order.
+    """
+
+    def _compute(block: BlockDescriptor, inputs: Sequence[Source], outputs: Sequence[Source],
+                 mask: Optional[Source]) -> np.ndarray:
+        block_id = _block_id(get_blocking(shape, tile_shape), block.inner_block.begin)
+        tile_seg = _segment_tile(block, seg_func, resolve_source(input_handle), block_id, ndim, in_ndim)
+        core, sizes = _relabel_consecutive(tile_seg[to_roi(block.inner_block_local)], with_background)
+        outputs[0][to_roi(block.inner_block)] = core
+        return sizes
+
+    return _compute
+
+
+def _make_count(shape: Tuple[int, ...], tile_shape: Tuple[int, ...], with_background: bool,
+                store_handle: Union[Source, SourceSpec]) -> ComputeFn:
+    """Build the counting stage over an external block store: validate each slot, return its id range."""
+
+    def _compute(block: BlockDescriptor, inputs: Sequence[Source], outputs: Sequence[Source],
+                 mask: Optional[Source]) -> int:
+        store = resolve_source(store_handle)
+        block_id = _block_id(get_blocking(shape, tile_shape), block.inner_block.begin)
+        outer_shape = tuple(int(s) for s in block.outer_block.shape)
+        tile_seg = np.asarray(store[(block_id,) + tuple(slice(0, s) for s in outer_shape)])
+        _validate_tile_labels(tile_seg, outer_shape, f"block_store slot {block_id}")
+        return _id_range(tile_seg, with_background)
+
+    return _compute
+
+
+def _make_assemble(shape: Tuple[int, ...], tile_shape: Tuple[int, ...], offsets: np.ndarray,
+                   with_background: bool, store_handle: Union[Source, SourceSpec]) -> ComputeFn:
+    """Build the core-assembly stage: write a tile's core with global ids, return the core's ids and sizes."""
 
     def _compute(block: BlockDescriptor, inputs: Sequence[Source], outputs: Sequence[Source],
                  mask: Optional[Source]) -> Optional[np.ndarray]:
         store = resolve_source(store_handle)
-        output_ = outputs[0]
-        blocking = get_blocking(shape, tile_shape)
-        block_id = blocking.coordinates_to_block_id([int(c) for c in block.inner_block.begin])
+        block_id = _block_id(get_blocking(shape, tile_shape), block.inner_block.begin)
+        offset = int(offsets[block_id])
 
         outer_shape = tuple(int(s) for s in block.outer_block.shape)
         tile_seg = np.asarray(store[(block_id,) + tuple(slice(0, s) for s in outer_shape)])
-        _validate_tile_labels(tile_seg, outer_shape, offset_factor, f"block_store slot {block_id}")
-        tile_seg = _apply_offset(tile_seg, _block_offset(block_id, offset_factor, with_background), with_background)
-
         core = tile_seg[to_roi(block.inner_block_local)]
-        output_[to_roi(block.inner_block)] = core
+        outputs[0][to_roi(block.inner_block)] = _to_global(core, offset, with_background)
         # The ids that contribute to the output (i.e. the graph nodes); halo-only ids are not nodes.
-        ids = np.unique(core[core != 0]) if with_background else np.unique(core)
-        return ids if ids.size else None
+        ids, sizes = _object_counts(core, with_background)
+        if len(ids) == 0:
+            return None
+        return np.stack([ids + np.uint64(offset + (0 if with_background else 1)), sizes])
+
+    return _compute
+
+
+def _make_offset_write(shape: Tuple[int, ...], tile_shape: Tuple[int, ...], offsets: np.ndarray,
+                       with_background: bool, labeling: Optional[np.ndarray],
+                       spec: Optional[SourceSpec]) -> ComputeFn:
+    """Build the final write of the interface evidence: map tile-local ids to stitched ids, in place.
+
+    The per-block kernel is `relabel`'s dense one (``numpy.take``) preceded by the per-tile id offset,
+    which a plain `relabel` cannot apply. Exactly one of ``labeling`` (local execution) and ``spec``
+    (reopened once per worker, distributed execution) is set.
+    """
+    cache: Dict[str, np.ndarray] = {}
+
+    def _labeling() -> np.ndarray:
+        labels = cache.get("labeling")
+        if labels is None:
+            labels = labeling if labeling is not None else np.asarray(from_spec(spec)[full_roi(1)])
+            cache["labeling"] = labels
+        return labels
+
+    def _compute(block: BlockDescriptor, inputs: Sequence[Source], outputs: Sequence[Source],
+                 mask: Optional[Source]) -> None:
+        block_id = _block_id(get_blocking(shape, tile_shape), block.begin)
+        roi = to_roi(block)
+        local = inputs[0][roi]
+        outputs[0][roi] = np.take(_labeling(), _to_global(local, int(offsets[block_id]), with_background))
+        return None
 
     return _compute
 
@@ -295,8 +568,8 @@ def _check_output(out_array: SourceLike, shape: Tuple[int, ...]) -> Source:
     return out
 
 
-def _check_tiling(shape: Tuple[int, ...], tile_shape: Sequence[int],
-                  tile_overlap: Sequence[int]) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
+def _check_tiling(shape: Tuple[int, ...], tile_shape: Sequence[int], tile_overlap: Sequence[int],
+                  warn_zero_overlap: bool = True) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
     """Normalize and validate ``tile_shape`` / ``tile_overlap`` against the spatial shape."""
     ndim = len(shape)
     tile_shape = tuple(int(t) for t in tile_shape)
@@ -308,7 +581,7 @@ def _check_tiling(shape: Tuple[int, ...], tile_shape: Sequence[int],
         raise ValueError(f"tile_shape must be positive, got {tile_shape}.")
     if any(o < 0 for o in tile_overlap):
         raise ValueError(f"tile_overlap must be non-negative, got {tile_overlap}.")
-    if any(o == 0 for o in tile_overlap):
+    if warn_zero_overlap and any(o == 0 for o in tile_overlap):
         warnings.warn(
             f"tile_overlap {tile_overlap} is 0 along some axis: no overlap evidence is measured across the "
             "tile seams of that axis, so objects are never merged across them.", stacklevel=3,
@@ -322,7 +595,8 @@ def _resolve_metric(overlap_metric: Optional[str], evidence: str) -> str:
 
 
 def _check_stitching_args(beta: float, overlap_metric: Optional[str], min_overlap: int,
-                          competition_disaffinity: Optional[float]) -> None:
+                          competition_disaffinity: Optional[float], min_size: Optional[int],
+                          with_background: bool) -> None:
     """Validate the stitching hyper-parameters shared by the public functions."""
     if not 0.0 < float(beta) < 1.0:
         raise ValueError(f"beta must be in the exclusive range (0, 1), got {beta}.")
@@ -333,15 +607,18 @@ def _check_stitching_args(beta: float, overlap_metric: Optional[str], min_overla
     if competition_disaffinity is not None and not 0.0 < float(competition_disaffinity) < 1.0:
         raise ValueError("competition_disaffinity must be None or in the exclusive range (0, 1), got "
                          f"{competition_disaffinity}.")
+    if min_size is not None:
+        if int(min_size) < 1:
+            raise ValueError(f"min_size must be None or at least 1, got {min_size}.")
+        if not with_background:
+            raise ValueError("min_size requires with_background=True: the removed objects are set to the "
+                             "background label 0.")
 
 
-def _offset_factor(tile_shape: Tuple[int, ...], tile_overlap: Tuple[int, ...], n_blocks: int) -> int:
-    """The per-tile id offset factor, ``prod(haloed tile shape)``, checked against uint64 overflow."""
-    factor = int(np.prod([int(ts) + 2 * int(ov) for ts, ov in zip(tile_shape, tile_overlap)]))
-    if n_blocks * factor >= int(np.iinfo(np.uint64).max):
-        raise ValueError("Label id overflow: number_of_blocks * prod(haloed tile shape) exceeds uint64. "
-                         "Reduce the tile shape or the volume size.")
-    return factor
+def _store_shape(shape: Tuple[int, ...], tile_shape: Tuple[int, ...], tile_overlap: Tuple[int, ...]) -> Tuple[int, ...]:
+    """The block store shape ``(number_of_tiles, *haloed tile shape)`` of validated tiling arguments."""
+    blocking = get_blocking(shape, tile_shape)
+    return (int(blocking.number_of_blocks),) + tuple(ts + 2 * ov for ts, ov in zip(tile_shape, tile_overlap))
 
 
 def _make_block_store(store_shape: Tuple[int, ...], dtype: str, in_memory: bool, job_type: str,
@@ -373,20 +650,14 @@ def _make_block_store(store_shape: Tuple[int, ...], dtype: str, in_memory: bool,
     return store, _cleanup, capture_source(store, job_type), path
 
 
-def _merge_ids(results: Optional[list]) -> np.ndarray:
-    """Merge the per-block core-id arrays into the sorted, unique node id array (uint64)."""
-    arrays = [a for a in (results or []) if a is not None and len(a)]
+def _merge_nodes(results: Optional[list]) -> Tuple[np.ndarray, np.ndarray]:
+    """Merge the per-tile ``(2, K)`` id / size arrays into the sorted node ids and their sizes (uint64)."""
+    arrays = [a for a in (results or []) if a is not None and a.shape[1]]
     if not arrays:
-        return np.zeros((0,), dtype="uint64")
-    return np.unique(np.concatenate(arrays)).astype("uint64", copy=False)
-
-
-def _collect_rows(results: Optional[list]) -> np.ndarray:
-    """Concatenate the per-block correspondence rows into one ``(K, 8)`` uint64 array."""
-    rows = [r for r in (results or []) if r is not None and len(r)]
-    if not rows:
-        return np.zeros((0, _N_COLUMNS), dtype="uint64")
-    return np.concatenate(rows, axis=0)
+        return np.zeros((0,), dtype="uint64"), np.zeros((0,), dtype="uint64")
+    merged = np.concatenate(arrays, axis=1).astype("uint64", copy=False)
+    order = np.argsort(merged[0], kind="stable")  # every id belongs to one tile, so the ids are unique
+    return merged[0][order], merged[1][order]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -549,60 +820,159 @@ def _solve_correspondence_graph(n_nodes: int, uv: np.ndarray, costs: np.ndarray,
     return dense.reshape(-1).astype("uint64")
 
 
-def _final_mapping(node_ids: np.ndarray, node_labels: np.ndarray, with_background: bool) -> Dict[int, int]:
-    """The ``{id: stitched id}`` relabeling: consecutive ids from 1 (0 stays background when there is one)."""
+def _final_labels(node_labels: np.ndarray, sizes: Optional[np.ndarray], min_size: Optional[int]) -> np.ndarray:
+    """The stitched id of every node: consecutive ids from 1, or 0 for objects below ``min_size``.
+
+    The size of a stitched object is the sum of the sizes of its nodes (``sizes``, required with
+    ``min_size``).
+    """
     _, dense = np.unique(node_labels, return_inverse=True)
-    mapping = {int(nid): int(lab) + 1 for nid, lab in zip(node_ids.tolist(), dense.reshape(-1).tolist())}
+    dense = dense.reshape(-1)
+    if min_size is None or len(dense) == 0:
+        return (dense + 1).astype("uint64")
+    object_sizes = np.bincount(dense, weights=sizes.astype("float64"))
+    keep = object_sizes >= float(min_size)
+    final = np.zeros(len(object_sizes), dtype="uint64")
+    final[keep] = np.arange(1, int(keep.sum()) + 1, dtype="uint64")
+    return final[dense]
+
+
+def _solve_node_labels(rows: np.ndarray, node_ids: np.ndarray, sizes: Optional[np.ndarray], *, beta: float,
+                       overlap_metric: str, min_overlap: int, competition_disaffinity: Optional[float],
+                       min_size: Optional[int], n_threads: int) -> np.ndarray:
+    """Build and solve the correspondence graph in-process; returns the stitched id of every node."""
+    uv, costs = _build_correspondence_graph(rows, node_ids, overlap_metric, int(min_overlap), float(beta),
+                                            competition_disaffinity)
+    node_labels = _solve_correspondence_graph(len(node_ids), uv, costs, n_threads=n_threads)
+    return _final_labels(node_labels, sizes, min_size)
+
+
+def _make_labeling(node_ids: np.ndarray, final_ids: np.ndarray, n_total: int,
+                   with_background: bool) -> Union[np.ndarray, Dict[int, int]]:
+    """The labeling for `relabel`: a dense array over the ids ``0 .. n_total``, or a dict for sparse ids.
+
+    Ids that are not nodes (the background, halo-only objects) map to 0 in the dense array; they do not
+    occur in the pixels (except the background, which stays 0).
+    """
+    if n_total + 1 <= _DENSE_LABELING_FACTOR * len(node_ids) + _DENSE_LABELING_MIN:
+        labeling = np.zeros(n_total + 1, dtype="uint64")
+        labeling[node_ids.astype(np.intp)] = final_ids
+        return labeling
+    mapping = dict(zip(node_ids.tolist(), final_ids.tolist()))
     if with_background:
         mapping[0] = 0
     return mapping
 
 
-def _stitch_nodes(input_: SourceLike, out_array: SourceLike, tile_shape: Tuple[int, ...], node_ids: np.ndarray,
-                  rows: np.ndarray, *, beta: float, with_background: bool, overlap_metric: str, min_overlap: int,
-                  competition_disaffinity: Optional[float], num_workers: int, job_type: str,
-                  job_config: Optional[RunnerConfig], progress: ProgressLike = None) -> None:
-    """Graph + solve in-process, then write the node labeling from ``input_`` into ``out_array`` via `relabel`."""
-    uv, costs = _build_correspondence_graph(rows, node_ids, overlap_metric, int(min_overlap), float(beta),
-                                            competition_disaffinity)
-    node_labels = _solve_correspondence_graph(len(node_ids), uv, costs, n_threads=num_workers)
-    mapping = _final_mapping(node_ids, node_labels, with_background)
-    relabel(input_, mapping, output=out_array, block_shape=tile_shape, job_type=job_type, job_config=job_config,
-            num_workers=num_workers, progress=progress)
-
-
-def _stitch_from_store(store_handle, shape: Tuple[int, ...], tile_shape: Tuple[int, ...],
-                       tile_overlap: Tuple[int, ...], out_array: SourceLike, *, beta: float, with_background: bool,
-                       overlap_metric: str, min_overlap: int, competition_disaffinity: Optional[float],
-                       num_workers: int, job_type: str, job_config: Optional[RunnerConfig],
-                       return_before_stitching: bool,
+def _stitch_from_store(store_handle: Union[Source, SourceSpec], store: Source, id_ranges: Sequence[int],
+                       shape: Tuple[int, ...], tile_shape: Tuple[int, ...], tile_overlap: Tuple[int, ...],
+                       out_array: SourceLike, *, beta: float, with_background: bool, overlap_metric: str,
+                       min_overlap: int, competition_disaffinity: Optional[float], min_size: Optional[int],
+                       overlap_table: Optional[Union[str, os.PathLike]], reusable: bool, num_workers: int,
+                       job_type: str, job_config: Optional[RunnerConfig], return_before_stitching: bool,
                        progress: ProgressLike = None) -> Union[SourceLike, Tuple[SourceLike, np.ndarray]]:
-    """The shared stitching pipeline over a filled block store (see `stitch_block_segmentations`)."""
+    """The shared stitching pipeline over a filled block store (see `stitch_block_segmentations`).
+
+    ``id_ranges`` are the per-tile id ranges (see `_id_range`) that define the compact id offsets.
+    """
     ndim = len(shape)
-    blocking = get_blocking(shape, tile_shape)
-    offset_factor = _offset_factor(tile_shape, tile_overlap, int(blocking.number_of_blocks))
+    n_tiles = int(get_blocking(shape, tile_shape).number_of_blocks)
+    offsets, n_total = _compact_offsets(id_ranges)
     runner = get_runner(job_type, job_config)
 
-    # Stage 1: write the (offset) tile cores into the output; the core ids are the graph nodes.
-    assemble = _make_assemble(shape, tile_shape, offset_factor, with_background, store_handle)
-    id_results = runner.run(assemble, [], outputs=[out_array], block_shape=tile_shape, halo=tile_overlap,
-                            num_workers=num_workers, has_return_val=True, name="stitch-assemble", progress=progress)
-    node_ids = _merge_ids(id_results)
+    # Stage 1: write the tile cores with global ids into the output; the core ids are the graph nodes.
+    assemble = _make_assemble(shape, tile_shape, offsets, with_background, store_handle)
+    node_results = runner.run(assemble, [], outputs=[out_array], block_shape=tile_shape, halo=tile_overlap,
+                              num_workers=num_workers, has_return_val=True, name="stitch-assemble", progress=progress)
+    node_ids, sizes = _merge_nodes(node_results)
 
     # Stage 2: count the object overlaps in the shared halo faces of face-neighbouring tiles.
-    overlap_fn = _make_store_overlap(shape, tile_shape, tile_overlap, offset_factor, with_background,
-                                     store_handle, ndim)
-    ov_results = runner.run(overlap_fn, [out_array], block_shape=tile_shape, num_workers=num_workers,
-                            has_return_val=True, name="stitch-overlaps", progress=progress)
-    rows = _collect_rows(ov_results)
+    rows_fn = _make_store_rows(shape, tile_shape, tile_overlap, with_background, store_handle)
+    parameters = {"evidence": "halo", "shape": list(shape), "tile_shape": list(tile_shape),
+                  "tile_overlap": list(tile_overlap), "with_background": bool(with_background)}
+    rows = _count_overlaps(runner, rows_fn, n_tiles, store, parameters, overlap_table=overlap_table,
+                           reusable=reusable, min_overlap=min_overlap, num_workers=num_workers, job_type=job_type,
+                           progress=progress)
+    rows = _globalize_rows(rows, offsets, with_background)
 
     pre_stitch = np.asarray(as_source(out_array)[full_roi(ndim)]).copy() if return_before_stitching else None
 
     # Stage 3: the correspondence graph (in-process) and the block-wise relabeling of the output.
-    _stitch_nodes(out_array, out_array, tile_shape, node_ids, rows, beta=beta, with_background=with_background,
-                  overlap_metric=overlap_metric, min_overlap=min_overlap,
-                  competition_disaffinity=competition_disaffinity, num_workers=num_workers, job_type=job_type,
-                  job_config=job_config, progress=progress)
+    if len(node_ids):
+        final_ids = _solve_node_labels(rows, node_ids, sizes, beta=beta, overlap_metric=overlap_metric,
+                                       min_overlap=min_overlap, competition_disaffinity=competition_disaffinity,
+                                       min_size=min_size, n_threads=num_workers)
+        labeling = _make_labeling(node_ids, final_ids, n_total, with_background)
+        relabel(out_array, labeling, output=out_array, block_shape=tile_shape, job_type=job_type,
+                job_config=job_config, num_workers=num_workers, progress=progress)
+    if return_before_stitching:
+        return out_array, pre_stitch
+    return out_array
+
+
+def _stitch_interface(src: Source, segmentation_function: Callable, shape: Tuple[int, ...],
+                      tile_shape: Tuple[int, ...], tile_overlap: Tuple[int, ...], out_array: SourceLike, *,
+                      beta: float, with_background: bool, overlap_metric: str, min_overlap: int,
+                      competition_disaffinity: Optional[float], min_size: Optional[int],
+                      overlap_table: Optional[Union[str, os.PathLike]], num_workers: int, job_type: str,
+                      job_config: Optional[RunnerConfig], return_before_stitching: bool,
+                      progress: ProgressLike = None) -> Union[SourceLike, Tuple[SourceLike, np.ndarray]]:
+    """The store-free pipeline of `stitch_segmentation` (``evidence="interface"``)."""
+    ndim = len(shape)
+    out = as_source(out_array)
+    blocking = get_blocking(shape, tile_shape)
+    n_tiles = int(blocking.number_of_blocks)
+    runner = get_runner(job_type, job_config)
+
+    # Stage 0: segment each haloed tile and write its core with consecutive tile-local ids.
+    segment = _make_segment_core(shape, tile_shape, segmentation_function, with_background,
+                                 capture_source(src, job_type), ndim, src.ndim)
+    size_results = runner.run(segment, [], outputs=[out_array], block_shape=tile_shape, halo=tile_overlap,
+                              num_workers=num_workers, has_return_val=True, name="stitch-segment", progress=progress)
+    # Every core object is a node: the global ids 1 .. n_total, with the sizes in id order.
+    offsets, n_total = _compact_offsets([len(s) for s in size_results])
+    node_ids = np.arange(1, n_total + 1, dtype="uint64")
+    sizes = (np.concatenate(size_results).astype("uint64", copy=False) if n_total
+             else np.zeros((0,), dtype="uint64"))
+
+    pre_stitch = None
+    if return_before_stitching:
+        pre_stitch = np.asarray(out[full_roi(ndim)]).copy()
+        for block_id in range(n_tiles):
+            roi = to_roi(blocking.get_block(block_id))
+            pre_stitch[roi] = _to_global(pre_stitch[roi], int(offsets[block_id]), with_background)
+
+    # Stage 1: count the contact of the core objects across the tile interfaces (one voxel plane each).
+    rows_fn = _make_interface_rows(shape, tile_shape, 1, with_background, capture_source(out, job_type))
+    parameters = {"evidence": "interface", "shape": list(shape), "tile_shape": list(tile_shape), "overlap": 1,
+                  "with_background": bool(with_background)}
+    rows = _count_overlaps(runner, rows_fn, n_tiles, out, parameters, overlap_table=overlap_table,
+                           reusable=False, min_overlap=min_overlap, num_workers=num_workers, job_type=job_type,
+                           progress=progress)
+    rows = _globalize_rows(rows, offsets, with_background)
+
+    # Stage 2: the correspondence graph (in-process) and the single in-place write of the stitched ids.
+    if n_total:
+        final_ids = _solve_node_labels(rows, node_ids, sizes, beta=beta, overlap_metric=overlap_metric,
+                                       min_overlap=min_overlap, competition_disaffinity=competition_disaffinity,
+                                       min_size=min_size, n_threads=num_workers)
+        labeling = np.zeros(n_total + 1, dtype="uint64")
+        labeling[1:] = final_ids
+        spec: Optional[SourceSpec] = None
+        pre_cleanup: Optional[Callable[[str], None]] = None
+        if job_type != "local":  # persist the labeling so the worker tasks can reopen it
+            spec, tmp_dir = _persist_labeling(labeling, runner.config.tmp_root)
+            pre_cleanup = _make_cleanup(tmp_dir)
+        write = _make_offset_write(shape, tile_shape, offsets, with_background,
+                                   labeling if spec is None else None, spec)
+        try:
+            runner.run(write, [out_array], outputs=[out_array], block_shape=tile_shape, num_workers=num_workers,
+                       pre_cleanup=pre_cleanup, name="stitch-write", progress=progress)
+        except BaseException as err:
+            err.add_note("The final write of stitch_segmentation(evidence='interface') maps the tile-local ids "
+                         "in place, so the output now mixes tile-local and stitched ids and cannot be "
+                         "completed; re-run the stitching.")
+            raise
     if return_before_stitching:
         return out_array, pre_stitch
     return out_array
@@ -631,9 +1001,8 @@ def block_store_shape(shape: Sequence[int], tile_shape: Sequence[int], tile_over
         The store shape ``(number_of_tiles, *haloed tile shape)``.
     """
     shape = tuple(int(s) for s in shape)
-    tile_shape, tile_overlap = _check_tiling(shape, tile_shape, tile_overlap)
-    blocking = get_blocking(shape, tile_shape)
-    return (int(blocking.number_of_blocks),) + tuple(ts + 2 * ov for ts, ov in zip(tile_shape, tile_overlap))
+    tile_shape, tile_overlap = _check_tiling(shape, tile_shape, tile_overlap, warn_zero_overlap=False)
+    return _store_shape(shape, tile_shape, tile_overlap)
 
 
 def stitch_block_segmentations(
@@ -648,6 +1017,8 @@ def stitch_block_segmentations(
     overlap_metric: Optional[str] = None,
     min_overlap: int = 1,
     competition_disaffinity: Optional[float] = None,
+    min_size: Optional[int] = None,
+    overlap_table: Optional[Union[str, os.PathLike]] = None,
     num_workers: int = 1,
     job_type: str = "local",
     job_config: Optional[RunnerConfig] = None,
@@ -665,10 +1036,15 @@ def stitch_block_segmentations(
     objects that correspond are merged via a multicut over the instance-correspondence graph (see the
     module docstring and `stitch_segmentation` for the parameters).
 
+    The tile-local ids are made globally unique by adding the cumulative id ranges (the largest id) of
+    the preceding tiles, which a first pass over the store determines. Consecutive ids per tile
+    (``1 .. n``) therefore keep the global id range dense and the final relabeling an array lookup; with
+    sparse tile-local ids the relabeling falls back to a (slower) id mapping.
+
     Args:
         block_store: The block store (a numpy/zarr/n5 array or a `Source`) of shape
-            ``block_store_shape(shape, tile_shape, tile_overlap)``; must be integer-typed and, for
-            distributed execution, file-backed (reopenable). It is only read.
+            ``block_store_shape(shape, tile_shape, tile_overlap)``; must be integer-typed with
+            non-negative ids and, for distributed execution, file-backed (reopenable). It is only read.
         shape: The spatial shape of the segmentation / volume.
         tile_shape: The shape of the individual tiles (the inner, non-overlapping blocks).
         tile_overlap: The halo added on each side of a tile; the haloed tiles have shape
@@ -689,7 +1065,7 @@ def stitch_block_segmentations(
             larger prediction). ``None`` selects the default for the kind of evidence (see
             `DEFAULT_OVERLAP_METRICS`): ``"geometric"`` here, where two predictions of the *same* voxels
             are compared, and ``"max"`` where objects are compared across a tile interface
-            (`stitch_tiled_segmentation`).
+            (`stitch_tiled_segmentation`, `stitch_segmentation` with ``evidence="interface"``).
         min_overlap: Correspondences with fewer overlapping voxels are ignored (absolute support).
         competition_disaffinity: The soft repulsion between two objects of one tile that both match the
             same object of the neighbouring tile (a one-to-many correspondence), as a disaffinity in
@@ -703,12 +1079,22 @@ def stitch_block_segmentations(
             tile over-split than two objects that a tile merged: on ground-truth-annotated tile faces
             of a large watershed segmentation, ``0.8`` rejected many more true continuations than it
             prevented false merges.
+        min_size: Remove stitched objects with fewer voxels in the output (they become background), in
+            the same final write as the stitching. Requires ``with_background``. ``None`` keeps all.
+        overlap_table: An optional path for the measured correspondences, kept as a Parquet table
+            dataset (`bioimage_py.tables.TableDataset`, schema `OVERLAP_SCHEMA`: the two tile-local ids,
+            their overlap count, their sizes in the shared region, the axis and the two tile ids). A
+            complete table that was written for the same file-backed block store and tiling is reused,
+            so ``beta`` / ``overlap_metric`` / ``min_overlap`` / ``competition_disaffinity`` /
+            ``min_size`` can be changed without counting again. Without a path a local run keeps the
+            correspondences in memory and a distributed run writes them to a temporary table under
+            ``job_config.tmp_root`` (removed on success).
         num_workers: Number of parallel workers (threads for ``local``, tasks for distributed backends)
-            for the block-wise phases.
+            for the block-wise phases, and the number of threads of the in-process multicut.
         job_type: Execution backend: one of ``"local"``, ``"subprocess"`` or ``"slurm"``.
         job_config: Backend configuration (a `RunnerConfig` / `SlurmConfig`).
         return_before_stitching: Also return the pre-stitch segmentation (the assembled tile cores with
-            tile-unique offset ids), for debugging. It is an in-memory numpy copy of the whole output.
+            globally unique ids), for debugging. It is an in-memory numpy copy of the whole output.
         progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
             `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
@@ -718,11 +1104,11 @@ def stitch_block_segmentations(
     """
     shape = tuple(int(s) for s in shape)
     tile_shape, tile_overlap = _check_tiling(shape, tile_shape, tile_overlap)
-    _check_stitching_args(beta, overlap_metric, min_overlap, competition_disaffinity)
+    _check_stitching_args(beta, overlap_metric, min_overlap, competition_disaffinity, min_size, with_background)
     overlap_metric = _resolve_metric(overlap_metric, "halo")
 
     store = as_source(block_store)
-    expected_shape = block_store_shape(shape, tile_shape, tile_overlap)
+    expected_shape = _store_shape(shape, tile_shape, tile_overlap)
     if tuple(int(s) for s in store.shape) != expected_shape:
         raise ValueError(f"block_store has shape {tuple(store.shape)}, expected block_store_shape(...) = "
                          f"{expected_shape}.")
@@ -732,10 +1118,17 @@ def stitch_block_segmentations(
     out_array = _prepare_output(output, shape, job_type)
     _check_output(out_array, shape)
     store_handle = capture_source(store, job_type)
+
+    # The id ranges of the tiles (their largest ids) define the compact global id offsets.
+    runner = get_runner(job_type, job_config)
+    count = _make_count(shape, tile_shape, with_background, store_handle)
+    id_ranges = runner.run(count, [out_array], block_shape=tile_shape, halo=tile_overlap, num_workers=num_workers,
+                           has_return_val=True, name="stitch-count", progress=progress)
     return _stitch_from_store(
-        store_handle, shape, tile_shape, tile_overlap, out_array, beta=beta, with_background=with_background,
-        overlap_metric=overlap_metric, min_overlap=min_overlap, competition_disaffinity=competition_disaffinity,
-        num_workers=num_workers, job_type=job_type, job_config=job_config,
+        store_handle, store, id_ranges, shape, tile_shape, tile_overlap, out_array, beta=beta,
+        with_background=with_background, overlap_metric=overlap_metric, min_overlap=min_overlap,
+        competition_disaffinity=competition_disaffinity, min_size=min_size, overlap_table=overlap_table,
+        reusable=True, num_workers=num_workers, job_type=job_type, job_config=job_config,
         return_before_stitching=return_before_stitching, progress=progress,
     )
 
@@ -750,25 +1143,39 @@ def stitch_segmentation(
     beta: float = 0.5,
     shape: Optional[Sequence[int]] = None,
     with_background: bool = True,
+    evidence: str = "halo",
     overlap_metric: Optional[str] = None,
     min_overlap: int = 1,
     competition_disaffinity: Optional[float] = None,
+    min_size: Optional[int] = None,
+    overlap_table: Optional[Union[str, os.PathLike]] = None,
     num_workers: int = 1,
     job_type: str = "local",
     job_config: Optional[RunnerConfig] = None,
     return_before_stitching: bool = False,
     progress: ProgressLike = None,
 ) -> Union[SourceLike, Tuple[SourceLike, np.ndarray]]:
-    """Run a segmentation function tile-wise and stitch the results based on overlap.
+    """Run a segmentation function tile-wise and stitch the results.
 
-    Each tile is read with a halo (``tile_shape + 2 * tile_overlap``) and segmented independently. The
-    non-overlapping tile cores are written into the output; where two haloed tiles share voxels, their
-    two predictions are compared object by object, and objects that correspond are merged via a
-    multicut over the instance-correspondence graph -- whether or not their written cores touch at the
-    tile boundary. The haloed tile segmentations are kept in a temporary block store (an in-memory
-    array when the output is an in-memory numpy array, else a temporary zarr under
-    ``job_config.tmp_root``) that is removed on success and preserved on failure, so the already
-    segmented tiles can be stitched with `stitch_block_segmentations`.
+    Each tile is read with a halo (``tile_shape + 2 * tile_overlap``) and segmented independently, and
+    the non-overlapping tile cores are written into the output. Tile-local objects that correspond are
+    then merged via a multicut over the instance-correspondence graph. ``evidence`` selects where the
+    correspondence is measured:
+
+    - ``"halo"`` (default): where two haloed tiles share voxels, their two predictions of these voxels
+      are compared object by object, so objects are merged whether or not their written cores touch at
+      the tile boundary. The haloed tile segmentations are kept in a temporary block store (an
+      in-memory array when the output is an in-memory numpy array, else a temporary zarr under
+      ``job_config.tmp_root``; ``prod(tile_shape + 2 * tile_overlap) / prod(tile_shape)`` times the
+      volume). It is removed on success and preserved on failure, so the already segmented tiles can be
+      stitched with `stitch_block_segmentations`.
+    - ``"interface"``: only the tile cores are kept, and the objects are compared by their contact
+      across the tile interfaces (the two adjacent voxel planes), as in `stitch_tiled_segmentation`.
+      The halo only gives the segmentation function context, so that both tiles place an object
+      boundary near the interface consistently. No block store is needed and the output is written
+      once and relabeled in place once, which makes this the cheap mode for large volumes; two objects
+      must touch across the interface to be merged. A failure of the final (in-place) write leaves the
+      output partially relabeled, with no store to recover from.
 
     Args:
         input: The input data (a numpy/zarr/n5 array or a `Source`). If it has channels they must be
@@ -776,13 +1183,14 @@ def stitch_segmentation(
         segmentation_function: The per-tile segmentation function with signature
             ``f(tile_input, tile_id) -> labels``. It receives the haloed tile input and the tile id
             (passed in case the segmentation depends on the tile; ignore it otherwise) and returns an
-            integer label image of the tile's (haloed) spatial shape with ids unique within the tile
-            (0 is background when ``with_background``; ids must be smaller than the haloed tile's voxel
-            count). It is cloudpickled for distributed execution, so it must be picklable.
+            integer label image of the tile's (haloed) spatial shape with non-negative ids unique
+            within the tile (0 is background when ``with_background``). It is cloudpickled for
+            distributed execution, so it must be picklable.
         tile_shape: The shape of the individual tiles.
         tile_overlap: The halo added on each side of a tile; the input to the segmentation function
-            has size ``tile_shape + 2 * tile_overlap``, and the overlap is measured in the halo. A zero
-            overlap along an axis means objects are never merged across the seams of that axis.
+            has size ``tile_shape + 2 * tile_overlap``. With ``evidence="halo"`` the overlap is
+            measured in the halo, and a zero overlap along an axis means objects are never merged
+            across the seams of that axis.
         output: The ``uint64`` output array. Optional for local execution -- a numpy array is
             allocated and returned if omitted; **required** (file-backed) for distributed execution.
             Its chunks must divide ``tile_shape``.
@@ -793,21 +1201,32 @@ def stitch_segmentation(
             the input has trailing channel axes.
         with_background: Whether the problem has a background label (hard-coded ``0``) that is never
             stitched. Without background every id is an object, including ``0``.
-        overlap_metric: How the merge probability of two objects is computed from their overlap in the
-            shared halo region; one of ``"geometric"``, ``"iou"``, ``"dice"``, ``"min"`` or ``"max"``.
-            ``None`` selects ``"geometric"``. See `stitch_block_segmentations` for the definitions.
+        evidence: Where the correspondence of two tile-local objects is measured: ``"halo"`` (the
+            overlap of the two predictions of the shared halo region) or ``"interface"`` (the contact
+            of the tile cores across the tile interfaces, without a block store). See above.
+        overlap_metric: How the merge probability of two objects is computed from their overlap; one of
+            ``"geometric"``, ``"iou"``, ``"dice"``, ``"min"`` or ``"max"``. ``None`` selects
+            ``"geometric"`` for ``evidence="halo"`` and ``"max"`` for ``evidence="interface"``. See
+            `stitch_block_segmentations` for the definitions.
         min_overlap: Correspondences with fewer overlapping voxels are ignored (absolute support).
         competition_disaffinity: The soft repulsion between two objects of one tile that both match the
             same object of the neighbouring tile, as a disaffinity in ``(0, 1)``, or ``None`` (the
             default) to disable it. See `stitch_block_segmentations` for the semantics.
+        min_size: Remove stitched objects with fewer voxels in the output (they become background), in
+            the same final write as the stitching. Requires ``with_background``. ``None`` keeps all.
+        overlap_table: An optional path for the measured correspondences, kept as a Parquet table
+            dataset (`bioimage_py.tables.TableDataset`, schema `OVERLAP_SCHEMA`, with tile-local ids).
+            The path must be new, since the tile segmentations are recomputed by every call. Without
+            a path a local run keeps the correspondences in memory and a distributed run writes them
+            to a temporary table under ``job_config.tmp_root`` (removed on success).
         num_workers: Number of parallel workers (threads for ``local``, tasks for distributed
-            backends) for the tile-segmentation, core-assembly, overlap-counting and relabeling phases.
+            backends) for the block-wise phases, and the number of threads of the in-process multicut.
         job_type: Execution backend: one of ``"local"``, ``"subprocess"`` or ``"slurm"``.
         job_config: Backend configuration (a `RunnerConfig` / `SlurmConfig`). For distributed
             backends the temporary block store is created under ``job_config.tmp_root`` (required on
             slurm, where it must be on a shared filesystem).
         return_before_stitching: Also return the pre-stitch segmentation (the assembled tile cores with
-            tile-unique offset ids), for debugging. It is an in-memory numpy copy of the whole output.
+            globally unique ids), for debugging. It is an in-memory numpy copy of the whole output.
         progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
             `bioimage_py.progress.Progress` object receives the reports in place of a bar.
 
@@ -821,18 +1240,28 @@ def stitch_segmentation(
     ndim = len(shape)
     if in_ndim < ndim or tuple(int(s) for s in src.shape[:ndim]) != shape:
         raise ValueError(f"The input shape {tuple(src.shape)} does not start with the spatial shape {shape}.")
-    tile_shape, tile_overlap = _check_tiling(shape, tile_shape, tile_overlap)
-    _check_stitching_args(beta, overlap_metric, min_overlap, competition_disaffinity)
-    overlap_metric = _resolve_metric(overlap_metric, "halo")
+    if evidence not in EVIDENCE:
+        raise ValueError(f"evidence must be one of {EVIDENCE}, got {evidence!r}.")
+    tile_shape, tile_overlap = _check_tiling(shape, tile_shape, tile_overlap,
+                                             warn_zero_overlap=evidence == "halo")
+    _check_stitching_args(beta, overlap_metric, min_overlap, competition_disaffinity, min_size, with_background)
+    overlap_metric = _resolve_metric(overlap_metric, evidence)
 
     out_array = _prepare_output(output, shape, job_type)
     out = _check_output(out_array, shape)
 
-    blocking = get_blocking(shape, tile_shape)
-    offset_factor = _offset_factor(tile_shape, tile_overlap, int(blocking.number_of_blocks))
-    store_shape = block_store_shape(shape, tile_shape, tile_overlap)
-    # Tile-local ids are < offset_factor, so they fit uint32 unless the haloed tile is enormous.
-    store_dtype = "uint32" if offset_factor - 1 <= int(np.iinfo(np.uint32).max) else "uint64"
+    if evidence == "interface":
+        return _stitch_interface(
+            src, segmentation_function, shape, tile_shape, tile_overlap, out_array, beta=beta,
+            with_background=with_background, overlap_metric=overlap_metric, min_overlap=min_overlap,
+            competition_disaffinity=competition_disaffinity, min_size=min_size, overlap_table=overlap_table,
+            num_workers=num_workers, job_type=job_type, job_config=job_config,
+            return_before_stitching=return_before_stitching, progress=progress,
+        )
+
+    store_shape = _store_shape(shape, tile_shape, tile_overlap)
+    # The tile-local ids are consecutive, so they fit uint32 unless the haloed tile is enormous.
+    store_dtype = "uint32" if int(np.prod(store_shape[1:])) <= int(np.iinfo(np.uint32).max) else "uint64"
     in_memory = job_type == "local" and is_inmemory_numpy(out)
 
     runner = get_runner(job_type, job_config)
@@ -840,16 +1269,18 @@ def stitch_segmentation(
     store, store_cleanup, store_handle, store_path = _make_block_store(store_shape, store_dtype, in_memory,
                                                                        job_type, job_config)
     try:
-        # Stage 0: segment each haloed tile into its block store slot (tile-local ids).
-        segment = _make_segment(shape, tile_shape, segmentation_function, offset_factor, store_handle,
+        # Stage 0: segment each haloed tile into its block store slot (consecutive tile-local ids).
+        segment = _make_segment(shape, tile_shape, segmentation_function, with_background, store_handle,
                                 input_handle, ndim, in_ndim)
-        runner.run(segment, [out_array], block_shape=tile_shape, halo=tile_overlap, num_workers=num_workers,
-                   name="stitch-segment", progress=progress)
+        id_ranges = runner.run(segment, [out_array], block_shape=tile_shape, halo=tile_overlap,
+                               num_workers=num_workers, has_return_val=True, name="stitch-segment",
+                               progress=progress)
         # Stages 1-3: assemble the cores, count the halo overlaps, solve and relabel.
         result = _stitch_from_store(
-            store_handle, shape, tile_shape, tile_overlap, out_array, beta=beta, with_background=with_background,
-            overlap_metric=overlap_metric, min_overlap=min_overlap, competition_disaffinity=competition_disaffinity,
-            num_workers=num_workers, job_type=job_type, job_config=job_config,
+            store_handle, store, id_ranges, shape, tile_shape, tile_overlap, out_array, beta=beta,
+            with_background=with_background, overlap_metric=overlap_metric, min_overlap=min_overlap,
+            competition_disaffinity=competition_disaffinity, min_size=min_size, overlap_table=overlap_table,
+            reusable=False, num_workers=num_workers, job_type=job_type, job_config=job_config,
             return_before_stitching=return_before_stitching, progress=progress,
         )
     except BaseException as err:
@@ -873,6 +1304,8 @@ def stitch_tiled_segmentation(
     overlap_metric: Optional[str] = None,
     min_overlap: int = 1,
     competition_disaffinity: Optional[float] = None,
+    min_size: Optional[int] = None,
+    overlap_table: Optional[Union[str, os.PathLike]] = None,
     num_workers: int = 1,
     job_type: str = "local",
     job_config: Optional[RunnerConfig] = None,
@@ -909,8 +1342,17 @@ def stitch_tiled_segmentation(
         competition_disaffinity: The soft repulsion between two objects of one tile that both match the
             same object of the neighbouring tile, as a disaffinity in ``(0, 1)``, or ``None`` (the
             default) to disable it. See `stitch_block_segmentations` for the semantics.
+        min_size: Remove stitched objects with fewer voxels (they become background), in the same final
+            write as the stitching. Requires ``with_background``. ``None`` keeps all objects.
+        overlap_table: An optional path for the measured correspondences, kept as a Parquet table
+            dataset (`bioimage_py.tables.TableDataset`, schema `OVERLAP_SCHEMA`). A complete table that
+            was written for the same file-backed input and tiling is reused -- unless the input is
+            stitched in place -- so ``beta`` / ``overlap_metric`` / ``min_overlap`` /
+            ``competition_disaffinity`` / ``min_size`` can be changed without counting again. Without a
+            path a local run keeps the correspondences in memory and a distributed run writes them to
+            a temporary table under ``job_config.tmp_root`` (removed on success).
         num_workers: Number of parallel workers (threads for ``local``, tasks for distributed
-            backends) for the block-wise phases.
+            backends) for the block-wise phases, and the number of threads of the in-process multicut.
         job_type: Execution backend: one of ``"local"``, ``"subprocess"`` or ``"slurm"``.
         job_config: Backend configuration (a `RunnerConfig` / `SlurmConfig`).
         progress: The progress display. ``None`` or ``True`` shows a bar, ``False`` shows nothing, and a
@@ -929,24 +1371,36 @@ def stitch_tiled_segmentation(
         raise ValueError(f"tile_shape {tile_shape} must have one entry per axis ({ndim}).")
     if int(overlap) < 1:
         raise ValueError(f"overlap must be at least 1, got {overlap}.")
-    _check_stitching_args(beta, overlap_metric, min_overlap, competition_disaffinity)
+    _check_stitching_args(beta, overlap_metric, min_overlap, competition_disaffinity, min_size, with_background)
     overlap_metric = _resolve_metric(overlap_metric, "interface")
     out_array = _prepare_output(output, shape, job_type)
 
-    # The graph nodes are all ids of the segmentation (a block-wise reduction, no whole-volume pass).
-    node_ids = np.asarray(unique(segmentation, num_workers=num_workers, block_shape=tile_shape, job_type=job_type,
-                                 job_config=job_config, progress=progress)).astype("uint64")
+    # The graph nodes are all ids of the segmentation (a block-wise reduction, no whole-volume pass);
+    # their sizes are only needed for the size filter.
+    sizes: Optional[np.ndarray] = None
+    node_ids = unique(segmentation, return_counts=min_size is not None, num_workers=num_workers,
+                      block_shape=tile_shape, job_type=job_type, job_config=job_config, progress=progress)
+    if min_size is not None:
+        node_ids, sizes = node_ids
+        sizes = np.asarray(sizes).astype("uint64")
+    node_ids = np.asarray(node_ids).astype("uint64")
     if with_background:
-        node_ids = node_ids[node_ids != 0]
+        keep = node_ids != 0
+        node_ids, sizes = node_ids[keep], (None if sizes is None else sizes[keep])
 
     runner = get_runner(job_type, job_config)
-    overlap_fn = _make_tiled_overlap(shape, tile_shape, int(overlap), ndim, with_background)
-    results = runner.run(overlap_fn, [segmentation], block_shape=tile_shape, num_workers=num_workers,
-                         has_return_val=True, name="stitch-overlaps", progress=progress)
-    rows = _collect_rows(results)
+    n_tiles = int(get_blocking(shape, tile_shape).number_of_blocks)
+    rows_fn = _make_interface_rows(shape, tile_shape, int(overlap), with_background, capture_source(src, job_type))
+    parameters = {"evidence": "interface", "shape": list(shape), "tile_shape": list(tile_shape),
+                  "overlap": int(overlap), "with_background": bool(with_background)}
+    rows = _count_overlaps(runner, rows_fn, n_tiles, src, parameters, overlap_table=overlap_table,
+                           reusable=not same_array(src, as_source(out_array)), min_overlap=min_overlap,
+                           num_workers=num_workers, job_type=job_type, progress=progress)
 
-    _stitch_nodes(segmentation, out_array, tile_shape, node_ids, rows, beta=beta, with_background=with_background,
-                  overlap_metric=overlap_metric, min_overlap=min_overlap,
-                  competition_disaffinity=competition_disaffinity, num_workers=num_workers, job_type=job_type,
-                  job_config=job_config, progress=progress)
+    final_ids = _solve_node_labels(rows, node_ids, sizes, beta=beta, overlap_metric=overlap_metric,
+                                   min_overlap=min_overlap, competition_disaffinity=competition_disaffinity,
+                                   min_size=min_size, n_threads=num_workers)
+    labeling = _make_labeling(node_ids, final_ids, int(node_ids.max()) if len(node_ids) else 0, with_background)
+    relabel(segmentation, labeling, output=out_array, block_shape=tile_shape, job_type=job_type,
+            job_config=job_config, num_workers=num_workers, progress=progress)
     return out_array

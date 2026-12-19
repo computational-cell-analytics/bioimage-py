@@ -369,6 +369,61 @@ A compatible fresh call validates and skips completed parts. Use `resume_from` t
 distributed run with its original task assignments. The file-backed path does not accept
 `item_ids`; its retry unit is one batch.
 
+## Stitching a tile-wise segmentation
+
+`stitch_segmentation` runs a segmentation function tile by tile (each tile read with a halo) and
+merges the tile-local objects that belong together. `evidence` selects how they are matched:
+
+```python
+import zarr
+import bioimage_cpp as bic
+from bioimage_py.segmentation import stitch_segmentation
+
+def segment(tile, tile_id):
+    # Any function that returns an integer label image of the (haloed) tile; 0 is background.
+    return bic.segmentation.label(tile > 0.5, connectivity=1)
+
+out = zarr.open_array("seg.zarr", mode="w", shape=raw.shape, dtype="uint64", chunks=(64, 256, 256))
+
+# "halo" (default): compare the two predictions of the region that neighbouring haloed tiles share.
+# Objects are merged even if their written cores do not touch; needs a temporary store of all haloed tiles.
+stitch_segmentation(raw, segment, tile_shape=(64, 256, 256), tile_overlap=(8, 64, 64), output=out,
+                    num_workers=8)
+
+# "interface": keep only the tile cores and match objects by their contact across the tile interfaces.
+# No temporary store and one pass less over the output: the cheap mode for large volumes.
+stitch_segmentation(raw, segment, tile_shape=(64, 256, 256), tile_overlap=(8, 64, 64), output=out,
+                    evidence="interface", min_size=1000, num_workers=8, job_type="slurm")
+```
+
+- `overlap_metric` turns the overlap of two objects into a merge probability, and `beta` is the
+  threshold on it. The default metric depends on the evidence: `"geometric"` for `"halo"`, `"max"`
+  (overlap relative to the smaller object) for `"interface"` and for `stitch_tiled_segmentation`.
+- `min_size` removes stitched objects below a voxel count in the same final write.
+- `competition_disaffinity` (off by default) adds a soft repulsion between two objects of one tile that
+  both match the same object of the neighbouring tile.
+
+Two related entry points: `stitch_tiled_segmentation` stitches a segmentation that is already tiled
+(ids unique per tile) by interface contact, and `stitch_block_segmentations` stitches haloed tile
+segmentations that were produced externally and written into a block store (see `block_store_shape`).
+
+### Keeping the measured overlaps
+
+`overlap_table` writes the measured correspondences (ids, overlap count, object sizes, axis, tile ids)
+to a Parquet table dataset. For `stitch_tiled_segmentation` (with a separate output) and
+`stitch_block_segmentations` a complete table is reused, so the merge rule can be changed without
+counting the overlaps again:
+
+```python
+from bioimage_py.segmentation import stitch_tiled_segmentation
+
+stitch_tiled_segmentation(tiled, (64, 256, 256), out, overlap_table="overlaps", num_workers=8)
+# Reuses "overlaps": only the graph is solved and the output is rewritten.
+stitch_tiled_segmentation(tiled, (64, 256, 256), out, overlap_table="overlaps", beta=0.3, min_size=500)
+```
+
+Distributed runs always collect the overlaps through such a table (a temporary one when no path is given).
+
 ## Slurm configuration
 
 Slurm settings are cluster- and user-specific (partition, account, qos, node constraint, the shared

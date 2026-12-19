@@ -83,7 +83,16 @@ The package lives in `bioimage_py/`:
   multicut package). `stitch_segmentation`
   = fill the block store + `stitch_block_segmentations` (the public two-phase entry point for externally
   produced haloed tile segmentations, e.g. micro-sam's persistent GPU workers); the temporary store is
-  removed on success and preserved on any failure (its path is attached to the exception as a note). See "Segmentation stitching" in DESIGN_DOC.md.
+  removed on success and preserved on any failure (its path is attached to the exception as a note).
+  Tile-local ids become global through *compact* offsets (cumulative per-tile id ranges; tiles are
+  relabeled consecutively), so the node labeling is a dense array for `relabel` (dict fallback for
+  sparse external ids). `stitch_segmentation(evidence="interface")` is the store-free mode: only the
+  tile cores are written, objects are compared by their contact across the tile interfaces, and one
+  in-place `stitch-write` pass applies `labeling[local + offset[tile]]` (a private kernel — the one
+  stitching write that does not go through `relabel`, because of the per-tile offset). `min_size`
+  removes small stitched objects in the same final write. The overlap rows can be kept as a Parquet
+  `TableDataset` (`overlap_table`; always used, as a temp table, for distributed runs) and a complete
+  table is reused to re-solve with other parameters. See "Segmentation stitching" in DESIGN_DOC.md.
 - `evaluation/` — segmentation-comparison metrics built on a parallel contingency table. `contingency_table`
   returns the `ContingencyTable` dataclass primitive (sparse overlap counts via
   `bioimage_cpp.utils.segmentation_overlap`, additive across blocks with no halo; has a `drop_ignore`
@@ -148,7 +157,8 @@ Conventions (follow these):
   `take_dict` (gated by `_SUBSAMPLE_MIN_DICT` / `_SUBSAMPLE_MAX_DIVERSITY` so it never regresses on
   small dicts or pathologically diverse blocks; ~7–8× faster over a large volume) — but a dense array
   is still fastest. `util.take_mapping` is the single dict-relabel kernel: `relabel`, `label` (final
-  relabel), `stitch_segmentation` (final node labeling) and `size_filter` all route through it (the first three via
+  relabel), the stitching functions (final node labeling, only for sparse ids — their ids are normally
+  dense and applied as an array) and `size_filter` all route through it (the first three via
   `relabel` itself). `relabel_consecutive` derives its `{old_id: new_id}` mapping and delegates the write to
   `relabel` (kept as a dict, not a dense array, so it stays memory-safe for sparse/large input id
   spaces — the case it is most often used to compact). `bioimage_cpp` has no dense-array `take`.
@@ -199,7 +209,8 @@ the operations above (`stats`, `filters`, `segmentation.label` + `segmentation.w
 `segmentation.relabel` (apply a node labeling / relabeling map, in place by default; the canonical
 node-label writer, see Conventions) + `segmentation.relabel_consecutive`,
 `segmentation.stitch_segmentation` / `stitch_block_segmentations` / `stitch_tiled_segmentation` (a
-multicut over the instance-correspondence graph, on the `segmentation.multicut` solvers), the
+multicut over the instance-correspondence graph, on the `segmentation.multicut` solvers; halo or
+store-free interface evidence, compact ids, `min_size`, the Parquet overlap table), the
 whole-graph `segmentation.lifted_multicut` solvers + lifted-problem construction, and the
 block-wise hierarchical `segmentation.blockwise_multicut` / `blockwise_lifted_multicut` — per-block
 sub-problem solves distributed via the runner (`local` / `subprocess` / `slurm`), the reduce in-process
